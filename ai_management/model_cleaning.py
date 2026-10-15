@@ -394,7 +394,7 @@ def choose_call_mode(
 
 
 def build_model_request_body(
-    messages: list[dict[str, str]], *, model: str = "qwen-plus"
+    messages: list[dict[str, str]], *, model: str = "qwen-plus", output_token_ceiling: int = 12000
 ) -> dict[str, Any]:
     """Build the single canonical Qwen request used by realtime and Batch.
 
@@ -405,12 +405,15 @@ def build_model_request_body(
     advertise the stricter schema variant.
     """
 
+    if output_token_ceiling <= 0:
+        raise ValueError("输出 token 上限必须为正数")
     return {
         "model": model,
         "messages": messages,
         "temperature": 0.01,
         "seed": 1234,
         "enable_thinking": False,
+        "max_tokens": output_token_ceiling,
         "response_format": {"type": "json_object"},
     }
 
@@ -681,9 +684,14 @@ class BailianClient:
             timeout=httpx.Timeout(timeout_seconds, connect=10),
         )
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    def _request(
+        self, method: str, path: str, *, retryable: bool | None = None, **kwargs: Any
+    ) -> httpx.Response:
+        if retryable is None:
+            retryable = method.upper() in {"GET", "DELETE"}
         last_error: Exception | None = None
-        for attempt in range(5):
+        attempts = 5 if retryable else 1
+        for attempt in range(attempts):
             try:
                 response = self.client.request(method, path, **kwargs)
             except httpx.TransportError as exc:
@@ -702,10 +710,10 @@ class BailianClient:
                     delay = float(retry_after)
                 except ValueError:
                     delay = float(2**attempt)
-                if attempt < 4:
+                if retryable and attempt < attempts - 1:
                     time.sleep(min(60.0, max(1.0, delay)))
                     continue
-            if attempt < 4:
+            if retryable and attempt < attempts - 1:
                 time.sleep(min(60.0, float(2**attempt)))
         assert last_error is not None
         raise last_error
@@ -741,9 +749,20 @@ class BailianClient:
         if not isinstance(parsed, dict):
             raise ModelPayloadError("百炼结构化输出必须是JSON对象")
         usage = payload.get("usage") or {}
+        input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("completion_tokens")
+        usage_complete = (
+            isinstance(input_tokens, int)
+            and not isinstance(input_tokens, bool)
+            and input_tokens >= 0
+            and isinstance(output_tokens, int)
+            and not isinstance(output_tokens, bool)
+            and output_tokens >= 0
+        )
         return parsed, {
-            "input_tokens": int(usage.get("prompt_tokens") or 0),
-            "output_tokens": int(usage.get("completion_tokens") or 0),
+            "input_tokens": int(input_tokens or 0),
+            "output_tokens": int(output_tokens or 0),
+            "usage_complete": usage_complete,
         }
 
     def upload_batch_file(self, *, name: str, content: bytes) -> str:

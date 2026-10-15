@@ -6,6 +6,7 @@ import traceback
 from collections.abc import Mapping
 from typing import Any
 
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.orm import Session
 
 from ...config import get_settings
@@ -31,6 +32,28 @@ _REDACTED_KEY_PARTS = (
     "filename",
     "body",
 )
+
+
+def _database_exception(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (StatementError, DBAPIError)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _exception_chain_types(exc: BaseException) -> list[str]:
+    types: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(types) < 8:
+        seen.add(id(current))
+        types.append(type(current).__name__)
+        current = current.__cause__ or current.__context__
+    return types
 
 
 def sanitize_details(value: Any, *, depth: int = 0) -> Any:
@@ -60,6 +83,8 @@ def safe_exception_message(
 ) -> str:
     """Return a useful, bounded error summary without source payloads."""
 
+    if _database_exception(exc):
+        return "database operation failed"
     message = str(exc).replace("\x00", " ").strip()
     for value in sensitive_values:
         if value:
@@ -81,6 +106,8 @@ def safe_exception_traceback(
 ) -> str:
     """Return a bounded traceback with paths and sensitive values removed."""
 
+    if _database_exception(exc):
+        return " -> ".join(_exception_chain_types(exc))
     rendered = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     for value in sensitive_values:
         if value:
@@ -101,7 +128,7 @@ def exception_details(
 ) -> dict[str, Any]:
     """Build redacted diagnostic details for error events."""
 
-    return {
+    result = {
         **context,
         "phase": phase,
         "exception_type": type(exc).__name__,
@@ -115,6 +142,10 @@ def exception_details(
             sensitive_values=sensitive_values,
         ),
     }
+    if _database_exception(exc):
+        result["error_code"] = "DATABASE_ERROR"
+        result["exception_chain"] = _exception_chain_types(exc)
+    return result
 
 
 def record_event(

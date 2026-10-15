@@ -3,12 +3,20 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
+
+
+def _reject_nul(value: Any) -> Any:
+    if isinstance(value, str) and "\x00" in value:
+        raise ValueError("文本不能包含 NUL 字符")
+    return value
 
 
 class BusinessChatRequest(BaseModel):
     query: str = Field(min_length=1)
     conversation_id: str | None = None
+
+    _query_without_nul = field_validator("query", "conversation_id", mode="before")(_reject_nul)
 
 
 class CursorPage(BaseModel):
@@ -57,6 +65,10 @@ class MomentsInputs(BaseModel):
     tone: str = Field(default="", max_length=500)
     constraints: str = Field(default="", max_length=3000)
 
+    _text_without_nul = field_validator(
+        "request", "source_material", "audience", "tone", "constraints", mode="before"
+    )(_reject_nul)
+
 
 class MomentsRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -73,6 +85,10 @@ class WritingInputs(BaseModel):
     audience: str = Field(default="", max_length=500)
     tone: str = Field(default="", max_length=500)
     constraints: str = Field(default="", max_length=3000)
+
+    _text_without_nul = field_validator(
+        "request", "source_text", "audience", "tone", "constraints", mode="before"
+    )(_reject_nul)
 
 
 class WritingRunRequest(BaseModel):

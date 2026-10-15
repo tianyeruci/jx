@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     user_hmac_secret: str = "development-user-hmac-secret"
     public_base_url: str = "http://127.0.0.1:8000"
     bind_host: str = "127.0.0.1"
+    # AI routes may be served by a separately configured listener.  Keep this
+    # independent from bind_host: either listener being public requires the
+    # same authentication hardening.
+    ai_bind_address: str = "127.0.0.1"
     bind_port: int = Field(default=8000, ge=1, le=65535)
 
     database_url: str = "sqlite:///./ai_management.db"
@@ -71,6 +75,7 @@ class Settings(BaseSettings):
     cleaning_realtime_price_valid_until: str = ""
     cleaning_realtime_input_price_per_million: float = Field(default=0, ge=0)
     cleaning_realtime_output_price_per_million: float = Field(default=0, ge=0)
+    cleaning_output_token_ceiling: int = Field(default=12000, ge=1)
     cleaning_daily_budget_yuan: float = Field(default=10.0, ge=0)
     # Content-model cleaning only: short source entries are a human-review
     # condition.  This is server-side policy; it is snapshotted per batch by
@@ -190,7 +195,8 @@ class Settings(BaseSettings):
     def validate_production_secrets(self) -> "Settings":
         if (self.cleanup_hour, self.cleanup_minute) != (2, 0):
             raise ValueError("课程目录夜间刷新必须为 Asia/Shanghai 02:00")
-        non_loopback = self.bind_host not in {"127.0.0.1", "::1", "localhost"}
+        loopback_hosts = {"127.0.0.1", "::1", "localhost"}
+        non_loopback = self.bind_host not in loopback_hosts or self.ai_bind_address not in loopback_hosts
         if non_loopback and (
             self.internal_api_token.startswith("development-")
             or self.admin_api_token.startswith("development-")
@@ -206,12 +212,27 @@ class Settings(BaseSettings):
         if self.save_conversion_markdown:
             raise ValueError("生产环境禁止保存转换前策略 Markdown")
         missing: list[str] = []
-        if self.internal_api_token.startswith("development-") or len(self.internal_api_token) < 32:
+        secret_values = {
+            "INTERNAL_API_TOKEN": self.internal_api_token,
+            "ADMIN_API_TOKEN": self.admin_api_token,
+            "USER_HMAC_SECRET": self.user_hmac_secret,
+        }
+        def is_placeholder(value: str) -> bool:
+            normalized = value.strip().lower()
+            return (
+                not normalized
+                or normalized.startswith("development-")
+                or any(marker in normalized for marker in ("replace-with", "change-me", "default"))
+            )
+
+        if is_placeholder(self.internal_api_token) or len(self.internal_api_token) < 32:
             missing.append("INTERNAL_API_TOKEN")
-        if self.user_hmac_secret.startswith("development-") or len(self.user_hmac_secret) < 32:
+        if is_placeholder(self.user_hmac_secret) or len(self.user_hmac_secret) < 32:
             missing.append("USER_HMAC_SECRET")
-        if self.admin_api_token.startswith("development-") or len(self.admin_api_token) < 32:
+        if is_placeholder(self.admin_api_token) or len(self.admin_api_token) < 32:
             missing.append("ADMIN_API_TOKEN")
+        if len(set(secret_values.values())) != len(secret_values):
+            missing.append("认证密钥不得复用")
         if not self.database_url.startswith("postgresql"):
             missing.append("DATABASE_URL(生产必须使用PostgreSQL)")
         for field_name in (
@@ -224,7 +245,8 @@ class Settings(BaseSettings):
             "dify_course_dataset_id",
             "bailian_api_key",
         ):
-            if not getattr(self, field_name):
+            value = getattr(self, field_name)
+            if not value or any(marker in value.strip().lower() for marker in ("replace-with", "change-me", "default")):
                 missing.append(field_name.upper())
         if missing:
             raise ValueError(f"生产环境缺少配置：{', '.join(missing)}")

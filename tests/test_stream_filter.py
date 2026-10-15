@@ -2,10 +2,31 @@ from ai_management.stream_filter import (
     StreamingExactPrefixDeduper,
     StreamingInternalIdRedactor,
     StreamingPublicRedactor,
+    StreamingUrlRedactor,
     publicize_internal_references,
     redact_internal_ids,
     redact_internal_ids_in_value,
 )
+
+
+def test_streaming_url_redactor_preserves_punctuation_after_url():
+    redactor = StreamingUrlRedactor()
+    output = "".join(
+        redactor.feed(chunk)
+        for chunk in ("正文 https://example.com/a", "。下一句")
+    ) + redactor.finish()
+
+    assert output == "正文 （链接请使用课程卡片或引用）。下一句"
+
+
+def test_streaming_url_redactor_preserves_markdown_closing_parenthesis():
+    redactor = StreamingUrlRedactor()
+    output = "".join(
+        redactor.feed(chunk)
+        for chunk in ("[链接](https://example.com/a", ") 后文")
+    ) + redactor.finish()
+
+    assert output == "[链接]（链接请使用课程卡片或引用） 后文"
 
 
 def test_internal_ids_are_redacted_across_stream_chunks():

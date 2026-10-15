@@ -442,8 +442,6 @@ def clean_markdown_tables(markdown: str) -> MarkdownTableCleanResult:
             end = index + 1
             while end < len(lines) and not _TABLE_END_RE.search("\n".join(lines[index:end])):
                 end += 1
-            if end < len(lines):
-                end += 1
             source = "\n".join(lines[index:end])
             tables_seen += 1
             replacement, reason, converted, html_rows_skipped = _replace_html_table(source)

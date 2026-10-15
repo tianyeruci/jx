@@ -102,18 +102,28 @@ def decode_sse_json(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
     decoder = SSEDecoder()
     for chunk in chunks:
         for raw_event in decoder.feed(chunk):
+            if not raw_event:
+                continue
             if raw_event == "[DONE]":
                 return
             try:
-                yield json.loads(raw_event)
-            except json.JSONDecodeError:
-                continue
+                payload = json.loads(raw_event)
+            except json.JSONDecodeError as exc:
+                raise DifyAPIError("Dify 返回了损坏的 SSE JSON") from exc
+            if not isinstance(payload, dict):
+                raise DifyAPIError("Dify SSE 事件必须是 JSON 对象")
+            yield payload
     for raw_event in decoder.finish():
+        if not raw_event:
+            continue
         if raw_event != "[DONE]":
             try:
-                yield json.loads(raw_event)
-            except json.JSONDecodeError:
-                pass
+                payload = json.loads(raw_event)
+            except json.JSONDecodeError as exc:
+                raise DifyAPIError("Dify 返回了损坏的 SSE JSON") from exc
+            if not isinstance(payload, dict):
+                raise DifyAPIError("Dify SSE 事件必须是 JSON 对象")
+            yield payload
 
 
 class DifyClient:

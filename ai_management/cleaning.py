@@ -78,12 +78,21 @@ DISABLED_COURSE_STRATEGIES = frozenset(
 )
 
 
+def is_disabled_course_scope(*, strategy_code: str | None, knowledge_base_code: str | None) -> bool:
+    """Return whether a row belongs to the retired course-derived pipeline."""
+
+    return (
+        knowledge_base_code == COURSE_KNOWLEDGE_BASE_CODE
+        or strategy_code in DISABLED_COURSE_STRATEGIES
+    )
+
+
 def _reject_disabled_course_write(*, strategy_code: str, knowledge_base_code: str) -> None:
     """Reject every course-domain write before it creates local state."""
 
-    if (
-        knowledge_base_code == COURSE_KNOWLEDGE_BASE_CODE
-        or strategy_code in DISABLED_COURSE_STRATEGIES
+    if is_disabled_course_scope(
+        strategy_code=strategy_code,
+        knowledge_base_code=knowledge_base_code,
     ):
         raise ServiceError(
             "STRATEGY_DISABLED",
@@ -2761,6 +2770,10 @@ def retry_model_contract_item(
     batch = session.get(CleaningBatch, batch_id)
     if task is None or document is None or batch is None:
         raise ValueError("模型重试目标不存在")
+    _reject_disabled_course_write(
+        strategy_code=batch.strategy_code,
+        knowledge_base_code=batch.knowledge_base_code,
+    )
     if task.mode != "realtime":
         raise ValueError("仅允许重试 realtime 模型任务，避免意外产生 Batch 调用")
     if task.status != "completed":

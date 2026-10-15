@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 URL_START = re.compile(r"https?://|www\.", re.IGNORECASE)
-URL_END = re.compile(r"\s")
+URL_END = re.compile(r"[\s。！，；：、？！…）】》」』\]\}\"']")
 # ``\b`` is Unicode-aware in Python: a Chinese character next to an ASCII
 # identifier is considered a word boundary only on neither side.  Public
 # answers commonly place IDs directly after Chinese text, so use explicit
@@ -285,7 +285,10 @@ class StreamingUrlRedactor:
 
             match = URL_START.search(self.pending)
             if match is not None:
-                output.append(self.pending[: match.start()])
+                prefix = self.pending[: match.start()]
+                if prefix.endswith("]("):
+                    prefix = prefix[:-1]
+                output.append(prefix)
                 self.pending = self.pending[match.end() :]
                 self.suppressing = True
                 continue

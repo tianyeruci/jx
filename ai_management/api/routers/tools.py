@@ -79,11 +79,19 @@ def _workflow_stream(
     emitted_text = False
     metrics: dict[str, Any] = {}
     task_announced = False
+    terminal_received = False
     try:
         for item in client.stream_workflow(inputs=inputs, user=anonymous_user):
             task_id = str(item.get("task_id") or task_id)
             event_name = str(item.get("event") or "")
             data = item.get("data") or {}
+            if not isinstance(data, dict):
+                raise ServiceError(
+                    "DIFY_RESPONSE_INVALID",
+                    "Dify 工作流返回了无效数据",
+                    502,
+                    True,
+                )
             if task_id and not task_announced:
                 task_announced = True
                 cache.set_json(
@@ -107,7 +115,32 @@ def _workflow_stream(
                     emitted_text = True
                     yield emit("answer_delta", {"delta": delta})
             elif event_name == "workflow_finished":
-                outputs = data.get("outputs") or {}
+                status = str(data.get("status") or item.get("status") or "succeeded").lower()
+                if status in {"failed", "stopped", "error"}:
+                    raise ServiceError(
+                        "DIFY_UNAVAILABLE",
+                        "内容生成失败，请稍后重试",
+                        502,
+                        True,
+                    )
+                if status not in {"succeeded", "success", "completed"}:
+                    raise ServiceError(
+                        "DIFY_RESPONSE_INVALID",
+                        "Dify 工作流返回了无效终态",
+                        502,
+                        True,
+                    )
+                terminal_received = True
+                outputs = data.get("outputs", {})
+                if outputs is None:
+                    outputs = {}
+                if not isinstance(outputs, dict):
+                    raise ServiceError(
+                        "DIFY_RESPONSE_INVALID",
+                        "Dify 工作流输出格式无效",
+                        502,
+                        True,
+                    )
                 text_value = outputs.get("text") or outputs.get("answer") or ""
                 if text_value and not emitted_text:
                     if first_token_ms is None:
@@ -118,13 +151,25 @@ def _workflow_stream(
                     "total_tokens": data.get("total_tokens"),
                     "total_steps": data.get("total_steps"),
                 }
-            elif event_name in {"error", "workflow_error"}:
+            elif event_name in {
+                "error",
+                "workflow_error",
+                "workflow_failed",
+                "workflow_stopped",
+            }:
                 raise ServiceError(
                     "DIFY_UNAVAILABLE",
                     "内容生成失败，请稍后重试",
                     502,
                     True,
                 )
+        if not terminal_received:
+            raise ServiceError(
+                "DIFY_RESPONSE_INVALID",
+                "Dify 工作流未返回成功终态",
+                502,
+                True,
+            )
     except GeneratorExit:
         if task_id:
             try:
@@ -134,8 +179,6 @@ def _workflow_stream(
             cache.delete(f"ai:tool-task:{task_id}")
         raise
     except ServiceError as exc:
-        if task_id:
-            cache.delete(f"ai:tool-task:{task_id}")
         yield emit(
             "error",
             {
@@ -146,6 +189,9 @@ def _workflow_stream(
             },
         )
         return
+    finally:
+        if task_id:
+            cache.delete(f"ai:tool-task:{task_id}")
     yield emit(
         "message_end",
         {
@@ -166,8 +212,6 @@ def _workflow_stream(
         int((time.monotonic() - started) * 1000),
         metrics.get("total_tokens"),
     )
-    if task_id:
-        cache.delete(f"ai:tool-task:{task_id}")
 
 
 def _chat_stream(
@@ -186,6 +230,7 @@ def _chat_stream(
     yield emit("status", {"code": "generating", "message": "正在生成内容…"})
     answer = ""
     task_id = ""
+    terminal_received = False
     lock_context = cache.lock(f"ai:tool-conversation:{row.user_hash}:{row.kind}", ttl=600)
     lock_state = lock_context.__enter__()
     if not lock_state.acquired:
@@ -213,7 +258,7 @@ def _chat_stream(
                 ToolConversation.user_hash == row.user_hash,
                 ToolConversation.kind == row.kind,
                 ToolConversation.status == "active",
-            )
+            ).execution_options(populate_existing=True)
         )
         if fresh is None:
             yield emit(
@@ -234,6 +279,13 @@ def _chat_stream(
             inputs=inputs,
         ):
             data = item.get("data") or {}
+            if not isinstance(data, dict):
+                raise ServiceError(
+                    "DIFY_RESPONSE_INVALID",
+                    "Dify 对话返回了无效数据",
+                    502,
+                    True,
+                )
             task_id = str(item.get("task_id") or data.get("task_id") or task_id)
             if task_id:
                 cache.set_json(
@@ -247,6 +299,22 @@ def _chat_stream(
                 answer += delta
                 yield emit("answer_delta", {"delta": delta})
             if event in {"message_end", "message_finished"}:
+                status = str(data.get("status") or item.get("status") or "completed").lower()
+                if status in {"failed", "stopped", "error"}:
+                    raise ServiceError(
+                        "DIFY_UNAVAILABLE",
+                        "内容生成失败，请稍后重试",
+                        502,
+                        True,
+                    )
+                if status not in {"completed", "succeeded", "success"}:
+                    raise ServiceError(
+                        "DIFY_RESPONSE_INVALID",
+                        "Dify 对话返回了无效终态",
+                        502,
+                        True,
+                    )
+                terminal_received = True
                 row.dify_conversation_id = str(
                     data.get("conversation_id")
                     or item.get("conversation_id")
@@ -254,6 +322,13 @@ def _chat_stream(
                 )
                 row.last_active_at = datetime.now(timezone.utc)
                 session.commit()
+        if not terminal_received:
+            raise ServiceError(
+                "DIFY_RESPONSE_INVALID",
+                "Dify 对话流未返回成功终态",
+                502,
+                True,
+            )
         # Dify owns the short-lived conversation memory.  Do not persist
         # user素材 or generated正文 locally; only keep the opaque Dify ID and
         # activity timestamp needed for retention and access control.
@@ -265,11 +340,8 @@ def _chat_stream(
                 client.stop_chat(task_id, anonymous_user)
             except Exception:
                 logger.warning("failed to stop Chat after client disconnect")
-            cache.delete(f"ai:tool-task:{task_id}")
         raise
     except ServiceError as exc:
-        if task_id:
-            cache.delete(f"ai:tool-task:{task_id}")
         yield emit(
             "error",
             {
@@ -282,9 +354,9 @@ def _chat_stream(
         return
     finally:
         lock_context.__exit__(None, None, None)
+        if task_id:
+            cache.delete(f"ai:tool-task:{task_id}")
     yield emit("message_end", {"request_id": request_id, "task_id": task_id or None})
-    if task_id:
-        cache.delete(f"ai:tool-task:{task_id}")
 
 
 def _reset_stream(request_id: str):

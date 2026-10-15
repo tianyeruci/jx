@@ -5,13 +5,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import delete, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from ...cache import cache
 from ...db import get_session
 from ...errors import ServiceError
 from ...models import (
     BusinessConversation,
+    BusinessConversationSegment,
     BusinessMessage,
     BusinessProfile,
     Course,
@@ -19,6 +20,8 @@ from ...models import (
     ExternalDeletionTask,
     LearningRoute,
     LearningRouteProgress,
+    ToolConversation,
+    ToolMessage,
 )
 from ...security import require_admin_token, require_internal_token, user_hash
 from ...services.observability import record_event
@@ -259,29 +262,115 @@ def delete_user_ai_data(
 ) -> dict[str, Any]:
     """Delete user AI data while preserving aggregate course metrics and logs."""
     subject_hash = user_hash(raw_user_id.strip())
-    conversations = list(
+    from ...services.tool_conversations import conversation_lock_key, user_ownership_lock_key
+
+    ownership_lock = cache.lock(user_ownership_lock_key(subject_hash), ttl=600)
+    ownership_state = ownership_lock.__enter__()
+    if not ownership_state.acquired:
+        ownership_lock.__exit__(None, None, None)
+        raise ServiceError("CONFLICT", "用户数据正在清理，请稍后重试", 409, True)
+    # The initial query only discovers lock keys.  All data used for deletion
+    # is re-read after every stream lock is held, so a generation that commits
+    # a remote ID while locks are being acquired cannot be missed.
+    initial_conversations = list(
         session.scalars(
-            select(BusinessConversation)
-            .where(BusinessConversation.user_hash == subject_hash)
-            .options(selectinload(BusinessConversation.segments))
+            select(BusinessConversation).where(
+                BusinessConversation.user_hash == subject_hash
+            )
         )
     )
-    external_tasks = 0
-    for conversation in conversations:
-        for segment in conversation.segments:
-            session.add(
-                ExternalDeletionTask(
-                    kind="dify_conversation",
-                    external_id=segment.dify_conversation_id,
-                    payload={"user": segment.dify_user},
-                    attempts=0,
+    initial_tools = list(
+        session.scalars(select(ToolConversation).where(ToolConversation.user_hash == subject_hash))
+    )
+    stream_locks = []
+    try:
+        for row in sorted(initial_conversations, key=lambda item: item.id):
+            lock = cache.lock(f"ai:conversation-lock:{row.id}", ttl=600)
+            state = lock.__enter__()
+            if not state.acquired:
+                raise ServiceError("CONFLICT", "用户仍有会话正在生成，请稍后重试", 409, True)
+            stream_locks.append(lock)
+        locked_kinds = sorted({row.kind for row in initial_tools})
+        for kind in locked_kinds:
+            lock = cache.lock(conversation_lock_key(raw_user_id.strip(), kind), ttl=600)
+            state = lock.__enter__()
+            if not state.acquired:
+                raise ServiceError("CONFLICT", "用户仍有工具会话正在生成，请稍后重试", 409, True)
+            stream_locks.append(lock)
+
+        session.expire_all()
+        conversations = list(
+            session.scalars(
+                select(BusinessConversation).where(
+                    BusinessConversation.user_hash == subject_hash
                 )
             )
-            external_tasks += 1
-        session.delete(conversation)
-    session.execute(delete(LearningRouteProgress).where(LearningRouteProgress.user_hash == subject_hash))
-    session.execute(delete(BusinessProfile).where(BusinessProfile.user_hash == subject_hash))
-    session.commit()
+        )
+        tool_conversations = list(
+            session.scalars(
+                select(ToolConversation).where(ToolConversation.user_hash == subject_hash)
+            )
+        )
+        external_tasks = 0
+        for conversation in conversations:
+            segments = list(
+                session.scalars(
+                    select(BusinessConversationSegment).where(
+                        BusinessConversationSegment.conversation_id == conversation.id
+                    )
+                )
+            )
+            for segment in segments:
+                if not segment.dify_conversation_id:
+                    continue
+                exists = session.scalar(
+                    select(ExternalDeletionTask).where(
+                        ExternalDeletionTask.kind == "dify_conversation",
+                        ExternalDeletionTask.external_id == segment.dify_conversation_id,
+                    )
+                )
+                if exists is None:
+                    session.add(
+                        ExternalDeletionTask(
+                            kind="dify_conversation",
+                            external_id=segment.dify_conversation_id,
+                            payload={"user": segment.dify_user},
+                            attempts=0,
+                        )
+                    )
+                    external_tasks += 1
+            session.delete(conversation)
+        for tool_conversation in tool_conversations:
+            session.query(ToolMessage).filter(
+                ToolMessage.conversation_id == tool_conversation.id
+            ).delete()
+            if tool_conversation.dify_conversation_id:
+                exists = session.scalar(
+                    select(ExternalDeletionTask).where(
+                        ExternalDeletionTask.kind == "dify_tool_conversation",
+                        ExternalDeletionTask.external_id == tool_conversation.dify_conversation_id,
+                    )
+                )
+                if exists is None:
+                    session.add(
+                        ExternalDeletionTask(
+                            kind="dify_tool_conversation",
+                            external_id=tool_conversation.dify_conversation_id,
+                            payload={"kind": tool_conversation.kind, "user": f"u_{subject_hash[:40]}"},
+                        )
+                    )
+                    external_tasks += 1
+            session.delete(tool_conversation)
+        session.execute(delete(LearningRouteProgress).where(LearningRouteProgress.user_hash == subject_hash))
+        session.execute(delete(BusinessProfile).where(BusinessProfile.user_hash == subject_hash))
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        for lock in reversed(stream_locks):
+            lock.__exit__(None, None, None)
+        ownership_lock.__exit__(None, None, None)
     cache.delete(f"ai:profile:{subject_hash}")
     cache.delete(f"ai:route-progress:{subject_hash}")
     record_event(

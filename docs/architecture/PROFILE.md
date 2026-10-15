@@ -65,6 +65,7 @@ Only describe boundaries that actually exist.
 - Persistence ownership: existing cleaning tables and Dify document IDs.
 - Transaction boundaries: local cleaning state is committed before/around external publication according to the existing compensating workflow; Dify metadata is verified before success.
 - Migration rules: tool-session tables are added only through the Alembic migration; old tool-example settings are deleted by exact key during that migration; new Dify metadata fields remain idempotent and type conflicts fail closed.
+- Cleaning persistence now includes the schema-only source deletion generation/request timestamp from `o2p3q4r5s6t7` and the `cleaning_operation` journal from `p4q5r6s7t8u9`. The latter stores immutable per-operation price/token ceilings and legacy owner guards; it does not store prompts, source正文, filenames, credentials, or complete provider responses. `cleaning_document(file_id, sequence)` is unique and the migration refuses duplicate groups before changing the schema.
 - Tool-examples configuration remains transactionally stored in `AdminSetting` under a kind-scoped key; moments/writing use advanced-chat DSLs with typed Start variables and Dify `conversation_id`, while business DSL and tables remain unchanged.
 - Concurrency/idempotency: one activity document per cleaned output; same-name updates replace the previous Dify document through existing publication replacement; source deletion remains explicit.
 

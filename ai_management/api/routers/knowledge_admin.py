@@ -373,6 +373,17 @@ def _serialize_failed_item(
     }
 
 
+def _csv_safe_cell(value: Any) -> Any:
+    """Prevent spreadsheet formula interpretation while preserving JSON values."""
+
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if stripped.startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
 @router.get("/{kb_code}/upload-batches/{batch_id}/failed-items", response_model=None)
 def list_failed_upload_items(
     kb_code: str,
@@ -451,7 +462,12 @@ def list_failed_upload_items(
                     page_rows = rows[:500]
                     for document, file_row in page_rows:
                         writer.writerow(
-                            _serialize_failed_item(document, file_row, batch.strategy_code)
+                            {
+                                key: _csv_safe_cell(value)
+                                for key, value in _serialize_failed_item(
+                                    document, file_row, batch.strategy_code
+                                ).items()
+                            }
                         )
                     yield output.getvalue()
                     output.seek(0)
@@ -512,6 +528,11 @@ def approve_model_task(
 ) -> dict[str, Any]:
     _dataset_id(kb_code)
     batch = session.get(CleaningBatch, batch_id)
+    if batch is not None:
+        _reject_disabled_course_write(
+            strategy_code=batch.strategy_code,
+            knowledge_base_code=batch.knowledge_base_code,
+        )
     task = session.scalar(
         select(ModelCleaningTask)
         .where(
@@ -612,6 +633,10 @@ def retry_model_contract_item_route(
     batch = session.get(CleaningBatch, batch_id)
     if batch is None or batch.knowledge_base_code != kb_code:
         raise ServiceError("VALIDATION_ERROR", "上传批次不属于该知识库", 404, False)
+    _reject_disabled_course_write(
+        strategy_code=batch.strategy_code,
+        knowledge_base_code=batch.knowledge_base_code,
+    )
     try:
         return retry_model_contract_item(
             batch_id=batch_id,
@@ -827,6 +852,10 @@ def retry_publication_shard(
         or shard.status not in {"failed", "shard_pending"}
     ):
         raise ServiceError("VALIDATION_ERROR", "分片不存在或当前不可重试", 404, False)
+    _reject_disabled_course_write(
+        strategy_code=batch.strategy_code,
+        knowledge_base_code=batch.knowledge_base_code,
+    )
     shard.status = "shard_pending"
     shard.last_error = ""
     for document in shard.documents:
@@ -863,6 +892,10 @@ def replace_publication_shard(
         or shard.status != "succeeded"
     ):
         raise ServiceError("VALIDATION_ERROR", "分片不存在或当前不可精确替换", 404, False)
+    _reject_disabled_course_write(
+        strategy_code=batch.strategy_code,
+        knowledge_base_code=batch.knowledge_base_code,
+    )
     shard.status = "shard_pending"
     for document in shard.documents:
         document.status = "shard_pending"

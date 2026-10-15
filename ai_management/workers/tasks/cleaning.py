@@ -7,6 +7,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,6 @@ from knowledge_cleaner.dify import DifyKnowledgeClient
 from ...activity_cleaning import EVENT_METADATA_FIELDS, ActivityCleaningError
 from ...cache import cache
 from ...cleaning import (
-    DISABLED_COURSE_STRATEGIES,
     STRATEGY_REGISTRY,
     ChunkingConfig,
     cleaning_batch_cache_key,
@@ -33,6 +33,12 @@ from ...cleaning import (
     source_markdown_fallback_enabled,
     user_visible_warnings,
     validate_chunking_boundaries,
+)
+from ...cleaning_operations import (
+    mark_succeeded,
+    operation_marker_name,
+    prepare_operation,
+    send_admitted_operation,
 )
 from ...course_import import sync_cleaning_catalog_record
 from ...courses import rebuild_snapshot
@@ -660,19 +666,50 @@ def _publish_document(
         row.audit_json = audit
         session.commit()
 
-        document_id, dify_batch_id = client.create_document(
-            row.dify_document_name,
-            publication_markdown,
-            doc_form=chunking.doc_form,
-            process_mode=chunking.process_mode,
-            parent_mode=chunking.parent_mode,
-            parent_separator=chunking.parent_separator,
-            parent_max_tokens=chunking.parent_max_tokens,
-            child_separator=chunking.child_separator,
-            child_max_tokens=chunking.child_max_tokens,
-            parent_chunk_overlap=chunking.parent_chunk_overlap,
-            child_chunk_overlap=chunking.child_chunk_overlap,
+        marker = hashlib.sha256(
+            f"dify:{row.id}:{publication_digest}".encode("utf-8")
+        ).hexdigest()[:32]
+        remote_name = operation_marker_name(row.dify_document_name, marker)
+        operation = prepare_operation(
+            session,
+            kind="dify_document_create",
+            provider="dify",
+            owner_type="cleaning_document",
+            owner_id=row.id,
+            batch_id=batch.id,
+            request_fingerprint=publication_digest,
+            provider_marker=marker,
         )
+        response = send_admitted_operation(
+            session,
+            operation,
+            daily_limit=Decimal("0"),
+            sender=lambda: client.create_document(
+                remote_name,
+                publication_markdown,
+                doc_form=chunking.doc_form,
+                process_mode=chunking.process_mode,
+                parent_mode=chunking.parent_mode,
+                parent_separator=chunking.parent_separator,
+                parent_max_tokens=chunking.parent_max_tokens,
+                child_separator=chunking.child_separator,
+                child_max_tokens=chunking.child_max_tokens,
+                parent_chunk_overlap=chunking.parent_chunk_overlap,
+                child_chunk_overlap=chunking.child_chunk_overlap,
+            ),
+        )
+        if response is None:
+            if operation.state != "succeeded" or not operation.provider_resource_id:
+                raise RuntimeError("Dify创建操作已被占用且未完成，禁止重复创建")
+            document_id, dify_batch_id = operation.provider_resource_id, ""
+        else:
+            document_id, dify_batch_id = response
+            mark_succeeded(
+                session,
+                operation,
+                provider_resource_id=document_id,
+            )
+            session.commit()
         expected_parent_count = 1 if chunking.parent_mode == "full-doc" else None
         expected_child_counts: list[int] = []
         created_remote_id = document_id
@@ -1164,6 +1201,30 @@ def process_cleaning_file(self, file_id: str) -> bool:
             )
             if row is None or row.status not in {"pending", "processing"}:
                 return False
+            from ...cleaning import is_disabled_course_scope
+
+            if is_disabled_course_scope(
+                strategy_code=row.batch.strategy_code,
+                knowledge_base_code=row.batch.knowledge_base_code,
+            ):
+                row.status = "failed"
+                row.outcome = "failed"
+                row.stage = "failed"
+                row.error_code = "STRATEGY_DISABLED"
+                row.error_message = "课程与学习路线清洗入口已关闭"
+                row.lease_token = None
+                row.lease_expires_at = None
+                for document in row.documents:
+                    if document.status not in {"succeeded", "completed", "excluded"}:
+                        document.status = "failed"
+                        document.stage = "failed"
+                        document.error_code = "STRATEGY_DISABLED"
+                        document.error_message = row.error_message
+                        document.retryable = False
+                _refresh_file_state(session, row.id, commit=False)
+                _finish_batch(session, row.batch_id)
+                session.commit()
+                return False
             now = datetime.now(timezone.utc)
             token = uuid.uuid4().hex
             claimed = session.execute(
@@ -1190,30 +1251,6 @@ def process_cleaning_file(self, file_id: str) -> bool:
                 .options(selectinload(CleaningFile.batch), selectinload(CleaningFile.documents))
             )
             batch = row.batch
-            if (
-                batch.knowledge_base_code == "course"
-                or batch.strategy_code in DISABLED_COURSE_STRATEGIES
-            ):
-                row.status = "failed"
-                row.outcome = "failed"
-                row.stage = "failed"
-                row.error_code = "STRATEGY_DISABLED"
-                row.error_message = "课程与学习路线清洗入口已关闭"
-                _refresh_file_state(session, row.id, commit=False)
-                _finish_batch(session, row.batch_id)
-                record_event(
-                    level="WARNING",
-                    category="task",
-                    component="cleaning_worker",
-                    event_code="STRATEGY_DISABLED",
-                    status="failed",
-                    message="课程与学习路线清洗任务已阻断",
-                    resource_type="cleaning_file",
-                    resource_id=file_id,
-                    session=session,
-                )
-                session.commit()
-                return True
             strategy = STRATEGY_REGISTRY.get(batch.strategy_code)
             if batch.upload_mode != "raw" and strategy is None:
                 raise ValueError("清洗策略已从当前代码中移除")
@@ -1770,6 +1807,23 @@ def process_cleaning_document(self, document_id: str) -> bool:
                 return False
             batch = row.file.batch
             file_row = row.file
+            from ...cleaning import _reject_disabled_course_write
+
+            try:
+                _reject_disabled_course_write(
+                    strategy_code=batch.strategy_code,
+                    knowledge_base_code=batch.knowledge_base_code,
+                )
+            except Exception:
+                row.status = "failed"
+                row.stage = "failed"
+                row.error_code = "STRATEGY_DISABLED"
+                row.error_message = "课程与学习路线清洗入口已关闭"
+                row.retryable = False
+                _refresh_file_state(session, file_row.id, commit=False)
+                _finish_batch(session, file_row.batch_id)
+                session.commit()
+                return False
             result = _publish_source_file(
                 session,
                 file_row=file_row,

@@ -342,6 +342,8 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
     fallback_count = 0
     failed_shards = 0
     with SessionLocal() as session:
+        from ...cleaning import is_disabled_course_scope
+
         pending_documents = list(
             session.scalars(
                 select(CleaningDocument)
@@ -354,6 +356,20 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
             )
         )
         for document in pending_documents:
+            file_row = session.get(CleaningFile, document.file_id)
+            batch = session.get(CleaningBatch, file_row.batch_id) if file_row else None
+            if batch and is_disabled_course_scope(
+                strategy_code=batch.strategy_code,
+                knowledge_base_code=batch.knowledge_base_code,
+            ):
+                document.status = "failed"
+                document.stage = "failed"
+                document.error_code = "STRATEGY_DISABLED"
+                document.error_message = "课程与学习路线清洗入口已关闭"
+                document.retryable = False
+                touched_files.add(str(document.file_id))
+                touched_batches.add(str(batch.id))
+                continue
             queued_documents.setdefault(str(document.file_id), str(document.id))
 
         awaiting_documents = list(
@@ -368,11 +384,21 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
             )
         )
         for document in awaiting_documents:
-            batch_id = session.scalar(
-                select(CleaningFile.batch_id).where(CleaningFile.id == document.file_id)
-            )
-            if batch_id:
-                model_batches.add(str(batch_id))
+            file_row = session.get(CleaningFile, document.file_id)
+            batch = session.get(CleaningBatch, file_row.batch_id) if file_row else None
+            if batch and is_disabled_course_scope(
+                strategy_code=batch.strategy_code,
+                knowledge_base_code=batch.knowledge_base_code,
+            ):
+                document.status = "failed"
+                document.stage = "failed"
+                document.error_code = "STRATEGY_DISABLED"
+                document.error_message = "课程与学习路线清洗入口已关闭"
+                document.retryable = False
+                touched_files.add(str(document.file_id))
+                touched_batches.add(str(batch.id))
+            elif batch:
+                model_batches.add(str(batch.id))
 
         stale_model_documents = list(
             session.scalars(
@@ -393,6 +419,18 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
                 select(CleaningBatch).join(CleaningFile).where(CleaningFile.id == document.file_id)
             )
             if batch is None:
+                continue
+            if is_disabled_course_scope(
+                strategy_code=batch.strategy_code,
+                knowledge_base_code=batch.knowledge_base_code,
+            ):
+                document.status = "failed"
+                document.stage = "failed"
+                document.error_code = "STRATEGY_DISABLED"
+                document.error_message = "课程与学习路线清洗入口已关闭"
+                document.retryable = False
+                touched_files.add(str(document.file_id))
+                touched_batches.add(str(batch.id))
                 continue
             source_markdown = document.cleaned_markdown
             source_metadata = dict(document.metadata_json or {})
@@ -443,6 +481,24 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
                 or _utc(shard.updated_at) > processing_cutoff
             ):
                 continue
+            if shard.file and is_disabled_course_scope(
+                strategy_code=shard.file.batch.strategy_code,
+                knowledge_base_code=shard.file.batch.knowledge_base_code,
+            ):
+                shard.status = "failed"
+                shard.last_error = "课程与学习路线清洗入口已关闭"
+                for document in shard.documents:
+                    if document.status not in {"succeeded", "completed", "excluded"}:
+                        document.status = "failed"
+                        document.stage = "failed"
+                        document.error_code = "STRATEGY_DISABLED"
+                        document.error_message = shard.last_error
+                        document.retryable = False
+                touched_files.add(str(shard.file_id))
+                if shard.file:
+                    touched_batches.add(str(shard.file.batch_id))
+                failed_shards += 1
+                continue
             retryable = shard.attempts < 2
             shard.status = "shard_pending" if retryable else "failed"
             shard.last_error = (
@@ -477,7 +533,19 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
         post_batch_ids: set[str] = set()
         for document in stale_shard_documents:
             file_row = session.get(CleaningFile, document.file_id)
-            if file_row:
+            batch = session.get(CleaningBatch, file_row.batch_id) if file_row else None
+            if batch and is_disabled_course_scope(
+                strategy_code=batch.strategy_code,
+                knowledge_base_code=batch.knowledge_base_code,
+            ):
+                document.status = "failed"
+                document.stage = "failed"
+                document.error_code = "STRATEGY_DISABLED"
+                document.error_message = "课程与学习路线清洗入口已关闭"
+                document.retryable = False
+                touched_files.add(str(document.file_id))
+                touched_batches.add(str(batch.id))
+            elif file_row:
                 post_batch_ids.add(str(file_row.batch_id))
                 touched_files.add(str(file_row.id))
                 touched_batches.add(str(file_row.batch_id))
@@ -793,6 +861,8 @@ def _cleanup_files_and_stale_tasks() -> None:
     status_cutoff = now - timedelta(days=settings.cleaning_status_retention_days)
     requeue: list[tuple[str, str]] = []
     with SessionLocal() as session:
+        from ...cleaning import is_disabled_course_scope
+
         stale = list(
             session.scalars(
                 select(CleaningFile).where(
@@ -802,6 +872,17 @@ def _cleanup_files_and_stale_tasks() -> None:
             )
         )
         for row in stale:
+            batch = session.get(CleaningBatch, row.batch_id)
+            if batch and is_disabled_course_scope(
+                strategy_code=batch.strategy_code,
+                knowledge_base_code=batch.knowledge_base_code,
+            ):
+                row.status = "failed"
+                row.error_code = "STRATEGY_DISABLED"
+                row.error_message = "课程与学习路线清洗入口已关闭"
+                _refresh_file_state(session, row.id, commit=False)
+                _finish_batch(session, row.batch_id)
+                continue
             if row.attempts < 2:
                 row.status = "pending"
                 requeue.append((str(row.id), row.original_filename))
@@ -873,6 +954,9 @@ def _terminalize_stale_model_tasks() -> None:
     poll_task_ids: set[str] = set()
     realtime_task_ids: set[str] = set()
     with SessionLocal() as session:
+        from ...cleaning import is_disabled_course_scope
+        from .model_cleaning import _terminalize_disabled_model_task
+
         tasks = list(
             session.scalars(
                 select(ModelCleaningTask)
@@ -884,6 +968,13 @@ def _terminalize_stale_model_tasks() -> None:
             )
         )
         for task in tasks:
+            batch = session.get(CleaningBatch, task.batch_id)
+            if batch and is_disabled_course_scope(
+                strategy_code=batch.strategy_code,
+                knowledge_base_code=batch.knowledge_base_code,
+            ):
+                _terminalize_disabled_model_task(session, task, batch)
+                continue
             provider_batch_ids = get_provider_batch_ids(task)
             provider_file_ids = {
                 str(file_id)

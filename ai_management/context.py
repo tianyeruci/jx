@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, time
-from zoneinfo import ZoneInfo
+from datetime import datetime
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
@@ -15,7 +14,6 @@ from .models import (
     BusinessMessage,
     BusinessProfile,
 )
-from .timeutil import BUSINESS_TIMEZONE, business_today
 
 
 @dataclass(slots=True)
@@ -33,6 +31,7 @@ def messages_after_summary(
     exclude_message_id: str | None = None,
     limit: int | None = None,
     newest: bool = False,
+    not_before: datetime | None = None,
 ) -> list[BusinessMessage]:
     conditions = [
         BusinessMessage.conversation_id == conversation.id,
@@ -51,6 +50,8 @@ def messages_after_summary(
                 ),
             )
         )
+    if not_before is not None:
+        conditions.append(BusinessMessage.created_at >= not_before)
     if exclude_message_id:
         conditions.append(BusinessMessage.id != exclude_message_id)
     order = (
@@ -75,25 +76,17 @@ def build_context(
     exclude_message_id: str | None = None,
 ) -> BuiltContext:
     settings = get_settings()
-    # The model only receives today's raw turns.  Older material is represented
-    # by the verified rolling summary, not a seven-day transcript.
-    today_start = datetime.combine(business_today(), time.min, tzinfo=BUSINESS_TIMEZONE)
-    today_start_utc = today_start.astimezone(ZoneInfo("UTC"))
-    conditions = [
-        BusinessMessage.conversation_id == conversation.id,
-        BusinessMessage.status.in_(["completed", "stopped"]),
-        BusinessMessage.created_at >= today_start_utc,
-    ]
     if exclude_message_id:
-        conditions.append(BusinessMessage.id != exclude_message_id)
-    statement = (
-        select(BusinessMessage)
-        .where(*conditions)
-        .order_by(BusinessMessage.created_at.desc(), BusinessMessage.id.desc())
-        .limit(settings.context_max_messages)
+        excluded = exclude_message_id
+    else:
+        excluded = None
+    messages = messages_after_summary(
+        session,
+        conversation,
+        exclude_message_id=excluded,
+        limit=settings.context_max_messages,
+        newest=True,
     )
-    messages = list(session.scalars(statement))
-    messages.reverse()
     rendered = [f"{'用户' if item.role == 'user' else '助手'}：{item.content}" for item in messages]
     total = 0
     kept: list[str] = []

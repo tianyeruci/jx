@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import time
@@ -14,6 +16,8 @@ import streamlit as st
 API_BASE = os.getenv("AI_MANAGEMENT_BASE_URL", "http://ai-management-api:8000").rstrip("/")
 INTERNAL_TOKEN = os.getenv("INTERNAL_API_TOKEN", "change-me")
 ADMIN_TOKEN = os.getenv("ADMIN_API_TOKEN", "change-me")
+TEST_UI_PASSWORD = os.getenv("TEST_UI_PASSWORD", "")
+USER_HMAC_SECRET = os.getenv("USER_HMAC_SECRET", "")
 DEFAULT_USER = os.getenv("TEST_USER_ID", "test-user-001")
 COURSE_CATALOG_AUTO_PUBLISH = os.getenv("COURSE_CATALOG_AUTO_PUBLISH", "true").strip().lower() in {
     "1",
@@ -74,6 +78,48 @@ CLEANING_UI_HIDDEN_RESPONSE_FIELDS = frozenset(
         TEST_UI_CLEANUP_RUN_METADATA_KEY,
     }
 )
+
+
+def _ui_config_fingerprint() -> str:
+    values = "\0".join((TEST_UI_PASSWORD, INTERNAL_TOKEN, ADMIN_TOKEN, USER_HMAC_SECRET))
+    return hashlib.sha256(values.encode("utf-8")).hexdigest()
+
+
+def _valid_test_ui_password() -> bool:
+    value = TEST_UI_PASSWORD.strip()
+    lowered = value.lower()
+    if len(value) < 32 or lowered in {"change-me", "replace-with", "default", "password"}:
+        return False
+    if any(marker in lowered for marker in ("change-me", "replace-with", "default")):
+        return False
+    if any(hmac.compare_digest(value, secret) for secret in (INTERNAL_TOKEN, ADMIN_TOKEN, USER_HMAC_SECRET)):
+        return False
+    return True
+
+
+def _require_test_ui_auth() -> None:
+    """Gate the operator UI before rendering controls or making API calls."""
+
+    if not _valid_test_ui_password():
+        st.error("TEST_UI_PASSWORD 未配置为独立的高熵密码，测试页已停止。")
+        st.stop()
+    fingerprint = _ui_config_fingerprint()
+    if st.session_state.get("test_ui_auth_fingerprint") != fingerprint:
+        st.session_state.pop("test_ui_authenticated", None)
+        st.session_state["test_ui_auth_fingerprint"] = fingerprint
+    if not st.session_state.get("test_ui_authenticated"):
+        with st.form("test_ui_login"):
+            password = st.text_input("测试页密码", type="password")
+            submitted = st.form_submit_button("登录")
+        if submitted and hmac.compare_digest(password, TEST_UI_PASSWORD):
+            st.session_state["test_ui_authenticated"] = True
+            st.rerun()
+        if submitted:
+            st.error("密码错误。")
+        st.stop()
+    if st.sidebar.button("退出测试页"):
+        st.session_state.pop("test_ui_authenticated", None)
+        st.rerun()
 
 
 def test_ui_cleanup_run_id() -> str:
@@ -1582,6 +1628,7 @@ def logs_tab() -> None:
 
 def main() -> None:
     st.set_page_config(page_title="AI管理服务测试页", layout="wide")
+    _require_test_ui_auth()
     st.title("AI管理服务极简测试页")
     render_api_notice(API_BASE)
     user_id = st.sidebar.text_input("测试用户 ID", DEFAULT_USER)

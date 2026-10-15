@@ -15,6 +15,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -332,6 +333,10 @@ class CleaningFile(Base, TimestampMixin):
     dedupe_released_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    source_delete_generation: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    source_delete_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     batch: Mapped[CleaningBatch] = relationship(back_populates="files")
     documents: Mapped[list["CleaningDocument"]] = relationship(
@@ -344,6 +349,7 @@ class CleaningFile(Base, TimestampMixin):
 
 class CleaningDocument(Base, TimestampMixin):
     __tablename__ = "cleaning_document"
+    __table_args__ = (UniqueConstraint("file_id", "sequence", name="uq_cleaning_document_file_sequence"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     file_id: Mapped[str] = mapped_column(
@@ -465,6 +471,57 @@ class DifyPublicationShard(Base, TimestampMixin):
 
     file: Mapped[CleaningFile] = relationship(back_populates="publication_shards")
     documents: Mapped[list[CleaningDocument]] = relationship(back_populates="publication_shard")
+
+
+class CleaningOperation(Base, TimestampMixin):
+    __tablename__ = "cleaning_operation"
+    __table_args__ = (
+        UniqueConstraint("operation_key", name="uq_cleaning_operation_key"),
+        UniqueConstraint("operation_token", name="uq_cleaning_operation_token"),
+        Index("ix_cleaning_operation_owner", "owner_type", "owner_id"),
+        Index("ix_cleaning_operation_batch", "batch_id"),
+        Index("ix_cleaning_operation_state", "state"),
+        Index("ix_cleaning_operation_admission_day", "admission_day"),
+        Index("ix_cleaning_operation_acceptance_run", "acceptance_run_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    operation_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    operation_token: Mapped[str] = mapped_column(String(128), nullable=False)
+    kind: Mapped[str] = mapped_column(String(50), nullable=False)
+    provider: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+    owner_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    owner_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    generation: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ordinal: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider_marker: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    provider_resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="prepared")
+    resolution: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    business_applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error_code: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    reserved_cost_high: Mapped[Any] = mapped_column(Numeric(18, 6), nullable=False, default=0)
+    actual_cost: Mapped[Any | None] = mapped_column(Numeric(18, 6), nullable=True)
+    cost_state: Mapped[str] = mapped_column(String(16), nullable=False, default="none")
+    admission_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    price_model: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    price_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    price_currency: Mapped[str] = mapped_column(String(16), nullable=False, default="CNY")
+    input_price_per_million: Mapped[Any | None] = mapped_column(Numeric(18, 8), nullable=True)
+    output_price_per_million: Mapped[Any | None] = mapped_column(Numeric(18, 8), nullable=True)
+    price_version: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    price_effective_date: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    price_valid_until: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    input_token_ceiling: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_token_ceiling: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    acceptance_run_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    acceptance_run_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    acceptance_run_limit: Mapped[Any | None] = mapped_column(Numeric(18, 6), nullable=True)
+    reconciliation_evidence_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class ExternalDeletionTask(Base, TimestampMixin):

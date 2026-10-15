@@ -195,91 +195,112 @@ def prepare_business_chat(
     redaction_rules = load_public_redaction_rules(session)
     query = redaction_rules.sanitize_text(query)
 
-    if conversation_id:
-        conversation = session.scalar(
-            select(BusinessConversation).where(
-                BusinessConversation.id == conversation_id,
-                BusinessConversation.user_hash == user_hash,
+    from .services.tool_conversations import user_ownership_lock_key
+
+    ownership_lock = cache.lock(user_ownership_lock_key(user_hash), ttl=600)
+    ownership_state = ownership_lock.__enter__()
+    if not ownership_state.acquired:
+        ownership_lock.__exit__(None, None, None)
+        raise ServiceError("CONFLICT", "用户数据正在清理，请稍后重试", 409, True)
+
+    lock_context = None
+    try:
+        if conversation_id:
+            conversation = session.scalar(
+                select(BusinessConversation).where(
+                    BusinessConversation.id == conversation_id,
+                    BusinessConversation.user_hash == user_hash,
+                )
+            )
+            if conversation is None:
+                raise ServiceError("CONVERSATION_NOT_FOUND", "历史对话不存在", 404, False)
+        else:
+            conversation = BusinessConversation(
+                user_hash=user_hash,
+                title=query[:40] or "新对话",
+                last_active_at=datetime.now(timezone.utc),
+            )
+            session.add(conversation)
+            session.flush()
+
+        profile = session.get(BusinessProfile, user_hash)
+        if profile is None:
+            profile = BusinessProfile(
+                user_hash=user_hash,
+                user_id=user_id,
+                display_name=user_display_name,
+            )
+            session.add(profile)
+        else:
+            if profile.user_id != user_id:
+                profile.user_id = user_id
+            if user_display_name and profile.display_name != user_display_name:
+                profile.display_name = user_display_name
+
+        lock_context = cache.lock(f"ai:conversation-lock:{conversation.id}", ttl=600)
+        acquired = lock_context.__enter__()
+        if not acquired:
+            lock_context.__exit__(None, None, None)
+            lock_context = None
+            raise ServiceError("CONVERSATION_BUSY", "当前对话正在生成回答，请稍后再试", 409, True)
+
+        user_message = BusinessMessage(
+            conversation_id=conversation.id,
+            role="user",
+            content=query,
+            status="completed",
+        )
+        assistant_message = BusinessMessage(
+            conversation_id=conversation.id,
+            role="assistant",
+            content="",
+            status="pending",
+        )
+        session.add_all([user_message, assistant_message])
+        session.flush()
+        context = build_context(session, conversation, user_hash, exclude_message_id=user_message.id)
+        configured_style = get_style_prompt(session, "business_answer").strip()
+        context.inputs.update(
+            {
+                "business_output_style": "\n\n".join(
+                    value
+                    for value in (
+                        configured_style,
+                        PUBLIC_REFERENCE_PRIVACY_INSTRUCTION,
+                    )
+                    if value
+                ),
+            }
+        )
+        conversation.last_active_at = datetime.now(timezone.utc)
+
+        segment = session.scalar(
+            select(BusinessConversationSegment).where(
+                BusinessConversationSegment.conversation_id == conversation.id,
+                BusinessConversationSegment.segment_date == business_today(),
             )
         )
-        if conversation is None:
-            raise ServiceError("CONVERSATION_NOT_FOUND", "历史对话不存在", 404, False)
-    else:
-        conversation = BusinessConversation(
-            user_hash=user_hash,
-            title=query[:40] or "新对话",
-            last_active_at=datetime.now(timezone.utc),
-        )
-        session.add(conversation)
-        session.flush()
-
-    profile = session.get(BusinessProfile, user_hash)
-    if profile is None:
-        profile = BusinessProfile(
-            user_hash=user_hash,
-            user_id=user_id,
-            display_name=user_display_name,
-        )
-        session.add(profile)
-    else:
-        if profile.user_id != user_id:
-            profile.user_id = user_id
-        if user_display_name and profile.display_name != user_display_name:
-            profile.display_name = user_display_name
-
-    lock_context = cache.lock(f"ai:conversation-lock:{conversation.id}", ttl=600)
-    acquired = lock_context.__enter__()
-    if not acquired:
-        lock_context.__exit__(None, None, None)
-        raise ServiceError("CONVERSATION_BUSY", "当前对话正在生成回答，请稍后再试", 409, True)
-
-    user_message = BusinessMessage(
-        conversation_id=conversation.id,
-        role="user",
-        content=query,
-        status="completed",
-    )
-    assistant_message = BusinessMessage(
-        conversation_id=conversation.id,
-        role="assistant",
-        content="",
-        status="pending",
-    )
-    session.add_all([user_message, assistant_message])
-    session.flush()
-    context = build_context(session, conversation, user_hash, exclude_message_id=user_message.id)
-    configured_style = get_style_prompt(session, "business_answer").strip()
-    context.inputs.update(
-        {
-            "business_output_style": "\n\n".join(
-                value
-                for value in (
-                    configured_style,
-                    PUBLIC_REFERENCE_PRIVACY_INSTRUCTION,
-                )
-                if value
-            ),
+        dify_conversation_id = segment.dify_conversation_id if segment else ""
+        anonymous_user = dify_user(user_id)
+        prepared = {
+            "conversation_id": conversation.id,
+            "user_message_id": user_message.id,
+            "assistant_message_id": assistant_message.id,
+            "dify_conversation_id": dify_conversation_id,
+            "anonymous_user": anonymous_user,
+            "inputs": context.inputs,
         }
-    )
-    conversation.last_active_at = datetime.now(timezone.utc)
-
-    segment = session.scalar(
-        select(BusinessConversationSegment).where(
-            BusinessConversationSegment.conversation_id == conversation.id,
-            BusinessConversationSegment.segment_date == business_today(),
-        )
-    )
-    dify_conversation_id = segment.dify_conversation_id if segment else ""
-    anonymous_user = dify_user(user_id)
-    prepared = {
-        "conversation_id": conversation.id,
-        "user_message_id": user_message.id,
-        "assistant_message_id": assistant_message.id,
-        "dify_conversation_id": dify_conversation_id,
-        "anonymous_user": anonymous_user,
-        "inputs": context.inputs,
-    }
-    session.commit()
+        session.commit()
+    except Exception:
+        session.rollback()
+        if lock_context is not None:
+            lock_context.__exit__(None, None, None)
+        ownership_lock.__exit__(None, None, None)
+        raise
+    # The ownership gate covers selection, stream-lock acquisition and the
+    # first durable local transaction.  The stream lock remains held through
+    # the SSE lifecycle and is released in the stream's finalizer below.
+    ownership_lock.__exit__(None, None, None)
 
     def stream() -> Iterator[bytes]:
         emit = SSEEmitter(request_id)
@@ -301,6 +322,7 @@ def prepare_business_chat(
         progress_finished = False
         progress_answer_emitted = False
         progress_answer_parts: list[str] = []
+        terminal_received = False
 
         def final_deduper() -> StreamingExactPrefixDeduper:
             nonlocal final_prefix_deduper
@@ -472,6 +494,22 @@ def prepare_business_chat(
                         for event in switch_answer_phase("final"):
                             yield event
                 elif event_name == "message_end":
+                    status = str(item.get("status") or "completed").lower()
+                    if status in {"failed", "stopped", "error"}:
+                        raise ServiceError(
+                            "DIFY_UNAVAILABLE",
+                            "Dify 生成过程中发生错误",
+                            502,
+                            True,
+                        )
+                    if status not in {"completed", "succeeded", "success"}:
+                        raise ServiceError(
+                            "DIFY_RESPONSE_INVALID",
+                            "Dify 对话返回了无效终态",
+                            502,
+                            True,
+                        )
+                    terminal_received = True
                     metadata = item.get("metadata") or {}
                     raw_resources = metadata.get("retriever_resources") or []
                     if isinstance(raw_resources, list):
@@ -492,6 +530,13 @@ def prepare_business_chat(
                         502,
                         True,
                     )
+            if not terminal_received:
+                raise ServiceError(
+                    "DIFY_RESPONSE_INVALID",
+                    "Dify 对话流未返回成功终态",
+                    502,
+                    True,
+                )
             final_delta = final_redactor.finish()
             final_delta = redact_internal_ids(final_delta)
             final_delta = final_deduper().feed(final_delta)
@@ -523,7 +568,10 @@ def prepare_business_chat(
             stop_key = f"ai:business-task-stopped:{dify_task_id}:{user_hash}"
             if dify_task_id and cache.get_json(stop_key):
                 final_status = "stopped"
+                error_to_emit = None
                 cache.delete(stop_key)
+            if dify_task_id:
+                cache.delete(f"ai:business-task:{dify_task_id}")
             total_ms = int((time.monotonic() - started) * 1000)
             recommendation: dict[str, Any] = {}
             try:
@@ -781,34 +829,40 @@ def list_conversation_messages(
 def delete_user_conversation(
     session: Session, *, user_hash: str, conversation_id: str
 ) -> list[tuple[str, str]]:
-    conversation = session.scalar(
-        select(BusinessConversation)
-        .where(
-            BusinessConversation.id == conversation_id,
-            BusinessConversation.user_hash == user_hash,
+    lock = cache.lock(f"ai:conversation-lock:{conversation_id}", ttl=600)
+    with lock as lock_state:
+        if not lock_state.acquired:
+            raise ServiceError("CONVERSATION_BUSY", "当前对话正在生成回答，请稍后再试", 409, True)
+        conversation = session.scalar(
+            select(BusinessConversation)
+            .where(
+                BusinessConversation.id == conversation_id,
+                BusinessConversation.user_hash == user_hash,
+            )
+            .options(selectinload(BusinessConversation.segments))
         )
-        .options(selectinload(BusinessConversation.segments))
-    )
-    if conversation is None:
-        raise ServiceError("CONVERSATION_NOT_FOUND", "历史对话不存在", 404, False)
-    targets = [
-        (segment.dify_conversation_id, segment.dify_user) for segment in conversation.segments
-    ]
-    session.delete(conversation)
-    session.commit()
-    client = _business_client()
-    for dify_conversation_id, anonymous_user in targets:
-        try:
-            client.delete_conversation(dify_conversation_id, anonymous_user)
-        except Exception as exc:
-            session.add(
-                ExternalDeletionTask(
-                    kind="dify_conversation",
-                    external_id=dify_conversation_id,
-                    payload={"user": anonymous_user},
-                    attempts=1,
-                    last_error=str(exc)[:1000],
+        if conversation is None:
+            raise ServiceError("CONVERSATION_NOT_FOUND", "历史对话不存在", 404, False)
+        targets = [
+            (segment.dify_conversation_id, segment.dify_user)
+            for segment in conversation.segments
+            if segment.dify_conversation_id
+        ]
+        for dify_conversation_id, anonymous_user in targets:
+            exists = session.scalar(
+                select(ExternalDeletionTask).where(
+                    ExternalDeletionTask.kind == "dify_conversation",
+                    ExternalDeletionTask.external_id == dify_conversation_id,
                 )
             )
-    session.commit()
-    return targets
+            if exists is None:
+                session.add(
+                    ExternalDeletionTask(
+                        kind="dify_conversation",
+                        external_id=dify_conversation_id,
+                        payload={"user": anonymous_user},
+                    )
+                )
+        session.delete(conversation)
+        session.commit()
+        return targets

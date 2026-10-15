@@ -106,6 +106,48 @@ def test_current_lazily_expires_previous_beijing_day_and_queues_exact_delete(
         assert task is not None
 
 
+def test_tool_create_is_blocked_by_user_ownership_gate(service_db):
+    from ai_management.errors import ServiceError
+
+    with service_db() as session:
+        key = tool_conversations.user_ownership_lock_key(user_hash("user"))
+        with tool_conversations.cache.lock(key, ttl=600) as held:
+            assert held.acquired
+            with pytest.raises(ServiceError) as error:
+                tool_conversations.create(session, "user", "moments", "sales")
+            assert error.value.code == "CONFLICT"
+
+
+def test_tool_create_rejects_type_format_change_after_integrity_recovery(
+    service_db, monkeypatch
+):
+    from sqlalchemy.exc import IntegrityError
+
+    with service_db() as session:
+        existing = ToolConversation(
+            user_hash=user_hash("race-user"),
+            kind="writing",
+            tool_type="expand",
+            output_format="article",
+        )
+        session.add(existing)
+        session.commit()
+        monkeypatch.setattr(
+            session,
+            "commit",
+            lambda: (_ for _ in ()).throw(IntegrityError("race", {}, None)),
+        )
+        with pytest.raises(Exception) as error:
+            tool_conversations.create(
+                session,
+                "race-user",
+                "writing",
+                "polish",
+                "wechat_public_account",
+            )
+        assert getattr(error.value, "code", None) == "CONFLICT"
+
+
 def test_reset_route_closes_current_session_and_old_path_is_not_found(service_db):
     with TestClient(app) as client:
         created = client.post(
@@ -151,3 +193,160 @@ def test_reset_phrase_returns_sse_without_calling_dify(service_db, monkeypatch):
         )
     assert response.status_code == 200
     assert "已开启新会话" in response.text
+
+
+def test_tool_chat_without_terminal_is_error_and_cleans_task_cache(service_db, monkeypatch):
+    from ai_management.api.routers import tools
+    from ai_management.cache import cache
+
+    class FakeDifyClient:
+        def __init__(self, *_args):
+            pass
+
+        def stream_chat(self, **_kwargs):
+            yield {
+                "event": "message",
+                "task_id": "tool-task-no-terminal",
+                "data": {"answer": "部分回答"},
+            }
+
+    monkeypatch.setattr(tools, "DifyAppClient", FakeDifyClient)
+    with TestClient(app) as client:
+        created = client.post(
+            "/internal/v1/tools/moments/conversations",
+            headers=HEADERS,
+            json={"type": "sales"},
+        )
+        response = client.post(
+            "/internal/v1/tools/moments/run",
+            headers=HEADERS,
+            json={
+                "conversation_id": created.json()["conversation_id"],
+                "inputs": {"request": "终态缺失测试"},
+            },
+        )
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert "event: message_end" not in response.text
+    assert cache.get_json("ai:tool-task:tool-task-no-terminal") is None
+
+
+@pytest.mark.parametrize("status", ["running", "unknown"])
+def test_tool_chat_unknown_or_nonterminal_status_is_error(service_db, monkeypatch, status):
+    from ai_management.api.routers import tools
+
+    class FakeDifyClient:
+        def __init__(self, *_args):
+            pass
+
+        def stream_chat(self, **_kwargs):
+            yield {
+                "event": "message_end",
+                "task_id": f"tool-task-{status}",
+                "data": {"status": status},
+            }
+
+    monkeypatch.setattr(tools, "DifyAppClient", FakeDifyClient)
+    with TestClient(app) as client:
+        created = client.post(
+            "/internal/v1/tools/moments/conversations",
+            headers=HEADERS,
+            json={"type": "sales"},
+        )
+        response = client.post(
+            "/internal/v1/tools/moments/run",
+            headers=HEADERS,
+            json={
+                "conversation_id": created.json()["conversation_id"],
+                "inputs": {"request": "无效终态测试"},
+            },
+        )
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert "message_end" not in response.text
+
+
+def test_workflow_non_mapping_outputs_is_structured_error():
+    from ai_management.api.routers.tools import _workflow_stream
+
+    class FakeDifyClient:
+        def stream_workflow(self, **_kwargs):
+            yield {
+                "event": "workflow_finished",
+                "task_id": "workflow-invalid-outputs",
+                "data": {"status": "succeeded", "outputs": []},
+            }
+
+    body = b"".join(
+        _workflow_stream(
+            client=FakeDifyClient(),
+            inputs={},
+            anonymous_user="anonymous",
+            request_id="request-workflow-invalid-outputs",
+            entry="writing_advisor",
+        )
+    ).decode()
+
+    assert "event: error" in body
+    assert "message_end" not in body
+
+
+def test_workflow_failed_terminal_is_structured_error_and_cleans_task_cache():
+    from ai_management.api.routers.tools import _workflow_stream
+    from ai_management.cache import cache
+
+    class FakeDifyClient:
+        def stream_workflow(self, **_kwargs):
+            yield {"event": "workflow_started", "task_id": "workflow-failed"}
+            yield {
+                "event": "workflow_finished",
+                "task_id": "workflow-failed",
+                "data": {"status": "failed", "outputs": {}},
+            }
+
+        def stop_workflow(self, *_args):
+            raise AssertionError("failed workflow should not be stopped")
+
+    body = b"".join(
+        _workflow_stream(
+            client=FakeDifyClient(),
+            inputs={},
+            anonymous_user="anonymous",
+            request_id="request-workflow-failed",
+            entry="writing_advisor",
+        )
+    ).decode()
+
+    assert "event: error" in body
+    assert "message_end" not in body
+    assert cache.get_json("ai:tool-task:workflow-failed") is None
+
+
+def test_workflow_eof_without_terminal_is_structured_error_and_cleans_task_cache():
+    from ai_management.api.routers.tools import _workflow_stream
+    from ai_management.cache import cache
+
+    class FakeDifyClient:
+        def stream_workflow(self, **_kwargs):
+            yield {
+                "event": "text_chunk",
+                "task_id": "workflow-eof",
+                "data": {"text": "部分结果"},
+            }
+
+    body = b"".join(
+        _workflow_stream(
+            client=FakeDifyClient(),
+            inputs={},
+            anonymous_user="anonymous",
+            request_id="request-workflow-eof",
+            entry="writing_advisor",
+        )
+    ).decode()
+
+    assert "event: answer_delta" in body
+    assert "event: error" in body
+    assert "message_end" not in body
+    assert cache.get_json("ai:tool-task:workflow-eof") is None

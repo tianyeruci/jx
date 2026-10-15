@@ -1,8 +1,10 @@
 import json
 
 import httpx
+import pytest
 
 from dify_client import (
+    DifyAPIError,
     SSEDecoder,
     decode_sse_json,
     explain_dify_error,
@@ -46,6 +48,12 @@ def test_decoder_ignores_comments_and_done_marker():
     assert list(decode_sse_json(chunks)) == [{"event": "message_end"}]
 
 
+def test_decoder_ignores_empty_data_keepalive():
+    assert list(decode_sse_json([b"data:\n\ndata: {\"event\":\"message_end\"}\n\n"])) == [
+        {"event": "message_end"}
+    ]
+
+
 def test_decoder_supports_multiline_data():
     decoder = SSEDecoder()
     events = decoder.feed(b'data: {"event":\ndata: "message_end"}\n\n')
@@ -54,6 +62,17 @@ def test_decoder_supports_multiline_data():
 
 def test_decoder_flushes_final_event_without_blank_line():
     assert list(decode_sse_json([b'data: {"event":"message_end"}'])) == [{"event": "message_end"}]
+
+
+def test_decoder_rejects_corrupt_business_json():
+    with pytest.raises(DifyAPIError):
+        list(decode_sse_json([b'data: {"event":"message"}\n\ndata: {broken}\n\n']))
+
+
+@pytest.mark.parametrize("payload", [b"null", b"[]", b'"text"', b"1"])
+def test_decoder_rejects_non_object_business_json(payload):
+    with pytest.raises(DifyAPIError):
+        list(decode_sse_json([b"data: " + payload + b"\n\n"]))
 
 
 def test_unpublished_workflow_error_is_actionable():

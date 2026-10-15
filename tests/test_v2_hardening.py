@@ -13,16 +13,80 @@ from ai_management.context import build_context
 from ai_management.main import app
 from ai_management.models import (
     BusinessConversation,
+    BusinessConversationSegment,
     BusinessMessage,
     Course,
     CourseClickDaily,
+    ExternalDeletionTask,
     LearningRouteProgress,
+    ToolConversation,
 )
 from ai_management.schemas import MomentsRunRequest, WritingRunRequest
 from ai_management.security import user_hash
 from ai_management.services.observability import record_event, sanitize_details
 from ai_management.timeutil import business_today
 from ai_management.workers.tasks.maintenance import _cleanup_history, _flush_clicks
+
+ADMIN_HEADERS = {
+    "X-Internal-Token": "test-internal-token",
+    "X-Admin-Token": "test-admin-token",
+}
+
+
+def test_admin_erasure_queues_both_tool_kinds_idempotently_and_skips_empty_remote(
+    service_db,
+):
+    subject = "erase-tools-user"
+    subject_hash = user_hash(subject)
+    with service_db() as session:
+        conversation = BusinessConversation(user_hash=subject_hash, title="business")
+        session.add(conversation)
+        session.flush()
+        session.add(
+            BusinessConversationSegment(
+                conversation_id=conversation.id,
+                segment_date=business_today(),
+                dify_conversation_id="business-remote",
+                dify_user=f"u_{subject_hash[:40]}",
+            )
+        )
+        session.add_all(
+            [
+                ToolConversation(
+                    user_hash=subject_hash,
+                    kind="moments",
+                    tool_type="sales",
+                    dify_conversation_id="moments-remote",
+                ),
+                ToolConversation(
+                    user_hash=subject_hash,
+                    kind="writing",
+                    tool_type="expand",
+                    dify_conversation_id="",
+                ),
+            ]
+        )
+        session.add(
+            ExternalDeletionTask(
+                kind="dify_tool_conversation",
+                external_id="moments-remote",
+                payload={"kind": "moments"},
+            )
+        )
+        session.commit()
+
+    with TestClient(app) as client:
+        response = client.delete(
+            f"/internal/v1/admin/users/{subject}/ai-data", headers=ADMIN_HEADERS
+        )
+    assert response.status_code == 200
+    assert response.json()["external_deletions_queued"] == 1
+    with service_db() as session:
+        tasks = list(session.scalars(select(ExternalDeletionTask)))
+        assert {(task.kind, task.external_id) for task in tasks} == {
+            ("dify_tool_conversation", "moments-remote"),
+            ("dify_conversation", "business-remote"),
+        }
 
 
 def test_tool_inputs_follow_dify_contract():
@@ -72,6 +136,40 @@ def test_context_uses_cursor_and_bounded_recent_messages(service_db):
     assert len(context.unsummarized_message_ids) == 50
     assert "message-030" in context.inputs["recent_history_text"]
     assert "message-029" not in context.inputs["recent_history_text"]
+
+
+def test_context_applies_summary_cursor_within_business_day(service_db):
+    with service_db() as session:
+        conversation = BusinessConversation(
+            user_hash="c" * 64,
+            title="cursor",
+            last_active_at=datetime.now(timezone.utc),
+        )
+        session.add(conversation)
+        session.flush()
+        base = datetime.now(timezone.utc).replace(hour=1, minute=0, second=0, microsecond=0)
+        messages = []
+        for index in range(4):
+            message = BusinessMessage(
+                conversation_id=conversation.id,
+                role="user" if index % 2 == 0 else "assistant",
+                content=f"cursor-message-{index}",
+                status="completed",
+                created_at=base + timedelta(microseconds=index),
+            )
+            session.add(message)
+            messages.append(message)
+        session.flush()
+        conversation.summary_through_message_id = messages[1].id
+        session.commit()
+
+        context = build_context(session, conversation, conversation.user_hash)
+
+    assert context.unsummarized_message_ids == [messages[2].id, messages[3].id]
+    assert "cursor-message-0" not in context.inputs["recent_history_text"]
+    assert "cursor-message-1" not in context.inputs["recent_history_text"]
+    assert "cursor-message-2" in context.inputs["recent_history_text"]
+    assert "cursor-message-3" in context.inputs["recent_history_text"]
 
 
 def test_retention_does_not_delete_when_summary_cannot_advance(service_db, monkeypatch):

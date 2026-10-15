@@ -199,6 +199,93 @@ def test_business_chat_stream_and_history(service_db, monkeypatch):
         assert profile.user_id == "user-001"
 
 
+def test_business_chat_without_terminal_is_failed_and_not_completed(service_db, monkeypatch):
+    from ai_management.cache import cache
+    from ai_management.dify import DifyAppClient
+
+    def fake_stream(self, **_kwargs):
+        yield {
+            "event": "message",
+            "answer": "流中断前的部分回答",
+            "task_id": "task-no-terminal",
+            "message_id": "dify-message-no-terminal",
+        }
+
+    monkeypatch.setattr(DifyAppClient, "stream_chat", fake_stream)
+    with TestClient(app) as client:
+        response = client.post(
+            "/internal/v1/business/chat",
+            headers=HEADERS,
+            json={"query": "终态缺失测试"},
+        )
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert "event: message_end" not in response.text
+    assert cache.get_json("ai:business-task:task-no-terminal") is None
+    with service_db() as session:
+        message = session.scalar(
+            select(BusinessMessage).where(BusinessMessage.dify_task_id == "task-no-terminal")
+        )
+        assert message is not None
+        assert message.status == "failed"
+
+
+def test_business_stop_failure_does_not_mark_stream_stopped(monkeypatch):
+    from ai_management.api.routers import business
+    from ai_management.cache import cache
+
+    cache.set_json(
+        "ai:business-task:task-stop-failure",
+        {"user_hash": user_hash("user-001")},
+        ttl=600,
+    )
+
+    class FailingClient:
+        def __init__(self, *_args):
+            pass
+
+        def stop_chat(self, *_args):
+            raise RuntimeError("stop failed")
+
+    monkeypatch.setattr(business, "DifyAppClient", FailingClient)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/internal/v1/business/chat/task-stop-failure/stop",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 500
+    stop_key = "ai:business-task-stopped:task-stop-failure:" + user_hash("user-001")
+    assert cache.get_json(stop_key) is None
+    cache.delete("ai:business-task:task-stop-failure")
+
+
+def test_business_confirmed_stop_marker_allows_eof_stopped_terminal(service_db, monkeypatch):
+    from ai_management.cache import cache
+    from ai_management.dify import DifyAppClient
+
+    stop_key = "ai:business-task-stopped:task-confirmed-stop:" + user_hash("user-001")
+
+    def fake_stream(self, **_kwargs):
+        yield {"event": "workflow_started", "task_id": "task-confirmed-stop"}
+        cache.set_json(stop_key, True, ttl=600)
+
+    monkeypatch.setattr(DifyAppClient, "stream_chat", fake_stream)
+    with TestClient(app) as client:
+        response = client.post(
+            "/internal/v1/business/chat",
+            headers=HEADERS,
+            json={"query": "确认停止后流结束"},
+        )
+
+    assert response.status_code == 200
+    assert "event: message_end" in response.text
+    assert '"status": "stopped"' in response.text
+    assert "event: error" not in response.text
+    assert cache.get_json("ai:business-task:task-confirmed-stop") is None
+
+
 def test_business_chat_does_not_load_course_catalog_or_route_progress(service_db, monkeypatch):
     from ai_management import context, conversations
     from ai_management.dify import DifyAppClient
@@ -594,7 +681,7 @@ def test_streaming_url_redactor_handles_split_url():
     assert result.endswith("后续说明")
 
 
-def test_context_includes_all_today_messages_despite_summary_cursor(service_db):
+def test_context_respects_summary_cursor_and_keeps_summary(service_db):
     with service_db() as session:
         conversation = BusinessConversation(
             user_hash="u",
@@ -616,10 +703,29 @@ def test_context_includes_all_today_messages_despite_summary_cursor(service_db):
         session.flush()
         conversation.summary_through_message_id = messages[1].id
         context = build_context(session, conversation, "u")
-        assert "消息0" in context.inputs["recent_history_text"]
-        assert "消息1" in context.inputs["recent_history_text"]
+        assert "消息0" not in context.inputs["recent_history_text"]
+        assert "消息1" not in context.inputs["recent_history_text"]
         assert "消息2" in context.inputs["recent_history_text"]
+        assert context.inputs["conversation_summary"] == "旧摘要"
         assert should_summarize(context) is False
+
+
+def test_context_keeps_yesterday_unsummarized_messages(service_db):
+    with service_db() as session:
+        conversation = BusinessConversation(user_hash="u-yesterday", title="测试")
+        session.add(conversation)
+        session.flush()
+        message = BusinessMessage(
+            conversation_id=conversation.id,
+            role="user",
+            content="昨天仍未摘要",
+            status="completed",
+            created_at=datetime.now(timezone.utc) - timedelta(days=1),
+        )
+        session.add(message)
+        session.flush()
+        context = build_context(session, conversation, "u-yesterday")
+        assert "昨天仍未摘要" in context.inputs["recent_history_text"]
 
 
 def test_seven_day_cleanup_keeps_active_summary_and_profile(

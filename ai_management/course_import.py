@@ -500,7 +500,7 @@ def _queue_cleanup(document_id: str, dataset_id: str, error: Exception) -> None:
                 external_id=document_id,
                 payload={"dataset_id": dataset_id},
                 attempts=0,
-                last_error=str(error)[:1000],
+                last_error=f"{type(error).__name__}: external cleanup failed"[:1000],
             )
         )
         session.commit()
@@ -516,6 +516,7 @@ def publish_catalog(catalog: Catalog, source_file: Path) -> dict[str, Any]:
         settings.dify_course_dataset_id,
         timeout=180,
     )
+    source_resource_id = hashlib.sha256(source_file.name.encode("utf-8")).hexdigest()[:32]
     created_ids: list[str] = []
     replacements: dict[tuple[str, str], str] = {}
     old_ids: list[str] = []
@@ -683,7 +684,7 @@ def publish_catalog(catalog: Catalog, source_file: Path) -> dict[str, Any]:
             status="succeeded",
             message="课程与路线目录发布完成",
             resource_type="source_file",
-            resource_id=source_file.name,
+            resource_id=source_resource_id,
             details={
                 **summary,
                 "created_documents": len(created_ids),
@@ -691,7 +692,7 @@ def publish_catalog(catalog: Catalog, source_file: Path) -> dict[str, Any]:
             },
         )
         return summary
-    except Exception as exc:
+    except Exception:
         for document_id in created_ids:
             try:
                 _remove_or_disable(client, document_id)
@@ -703,9 +704,9 @@ def publish_catalog(catalog: Catalog, source_file: Path) -> dict[str, Any]:
             component="course_catalog",
             event_code="COURSE_CATALOG_PUBLISH_FAILED",
             status="failed",
-            message=f"{type(exc).__name__}: {str(exc)[:800]}",
+            message="课程与路线目录发布失败",
             resource_type="source_file",
-            resource_id=source_file.name,
+            resource_id=source_resource_id,
             details={"created_documents": len(created_ids)},
         )
         raise

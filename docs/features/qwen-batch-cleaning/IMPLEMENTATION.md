@@ -32,6 +32,7 @@
 - 清洗策略复用模型传输、校验、Metadata 和发布工程能力，但不复用认知、咨询会议总结、最近活动的业务结果 Schema。
 - 最近活动固定 realtime；四个内容模型策略由服务器配置决定 realtime 或 Batch，Batch 保持 100 候选 / 200000 Token 阈值。
 - realtime 与 Batch 通过 `build_model_request_body` 共用 `temperature=0.01`、`enable_thinking=false`、`seed=1234` 和 JSON object 输出；seed 已按百炼 OpenAI 兼容接口支持范围核对，不承诺字节级复现。
+- canonical request body also carries the supported legacy `max_tokens` output cap (default 12000); complete UTF-8 JSON framing is the conservative input ceiling. Non-idempotent/paid POST transport is single-attempt, while GET and exact idempotent DELETE retain bounded retry.
 - 契约失败由 Worker 写入受控 `audit_root/model-review/<strategy>+<original-stem>.json`，保留响应指纹/受控模型结果、字段路径和错误摘要；本地条目保留源 Markdown 但保持 `review_required`，事件审计复用当前事务，避免测试 SQLite 并发锁。
 - 发布前在同知识库/策略/规格锁内按规范化最终正文指纹去重；重复条目标记 `excluded` 并写入去重范围，未审批条目不会创建 Dify 文档。显式 approve 复用既有内部复核入口后才重新排队发布，exclude 为终态。
 
@@ -62,7 +63,7 @@ Reuse: `choose_call_mode`, existing Qwen client/request builder, Prompt version/
 
 - Public API/SSE: no new fields; existing strategy discovery and answer stream remain compatible.
 - Dify environment `ACTIVITY_MAX_RESULTS` defaults to 10 and feeds the numeric `activity_max_results` output; activity Code adds semantic intent/detail behavior but no external SSE schema change.
-- Persistent schema: none.
+- Persistent schema: the existing cleaning schema now carries source deletion generation/request timestamps, and C1 adds `cleaning_operation` with immutable per-send price/token snapshots plus migration-only `legacy_owner_guard` rows for pre-journal model tasks, documents, and publication shards. A unique `(file_id, sequence)` constraint is installed only after a duplicate self-check; existing provider IDs, usage, audit and source records remain unchanged.
 - Runtime: recent activity never schedules Batch; content strategies snapshot realtime/Batch mode at task creation.
 - Security/data: only allowlisted public Metadata crosses to Dify; old target-strategy general data is deleted without backup only after exact ownership/ID manifest validation; subsequent processing is limited to new uploads and their artifacts remain.
 

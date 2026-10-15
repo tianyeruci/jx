@@ -90,6 +90,40 @@ def test_simple_html_table_is_converted():
     assert result.issues == ()
 
 
+def test_html_table_does_not_consume_following_paragraph():
+    result = clean_markdown_tables(
+        """<table>
+<tr><th>项目</th><th>结果</th></tr>
+<tr><td>A</td><td>通过</td></tr>
+</table>
+重要正文不能丢失。
+"""
+    )
+
+    assert result.markdown == "项目：A；结果：通过。\n重要正文不能丢失。\n"
+
+
+def test_adjacent_html_tables_and_following_paragraph_are_preserved():
+    result = clean_markdown_tables(
+        """<table>
+<tr><th>项目</th><th>结果</th></tr>
+<tr><td>A</td><td>通过</td></tr>
+</table>
+<table>
+<tr><th>项目</th><th>结果</th></tr>
+<tr><td>B</td><td>待复核</td></tr>
+</table>
+后续正文。
+"""
+    )
+
+    assert result.markdown == (
+        "项目：A；结果：通过。\n"
+        "项目：B；结果：待复核。\n"
+        "后续正文。\n"
+    )
+
+
 def test_complex_html_table_is_demoted_without_losing_text():
     source = """<table>
 <tr><th>项目</th><th>结果</th></tr>

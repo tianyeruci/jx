@@ -10,7 +10,7 @@ from openpyxl import Workbook, load_workbook
 from sqlalchemy import select
 
 from .course_import import _course_text, _route_text
-from .models import CleaningDocument, CleaningFile, CourseDirection
+from .models import CleaningBatch, CleaningDocument, CleaningFile, CourseDirection
 from .sanitization import sanitize_for_knowledge
 from .schemas import CourseRecord, RouteRecord
 
@@ -40,6 +40,15 @@ REVIEW_HEADERS = [
     "学习目标（JSON数组）",
     "路线阶段与课程顺序（JSON）",
 ]
+
+
+def _write_review_row(sheet, row_number: int, values: list[Any]) -> None:
+    """Write review values with explicit string typing for safe round trips."""
+
+    for column, value in enumerate(values, start=1):
+        cell = sheet.cell(row=row_number, column=column, value=value)
+        if isinstance(value, str):
+            cell.data_type = "s"
 
 
 def _review_values(document: CleaningDocument) -> list[Any]:
@@ -155,10 +164,12 @@ def export_catalog_review(session, *, batch_id: str, file_id: str) -> bytes:
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "审核"
-    sheet.append(headers)
-    for document in documents:
-        sheet.append(
-            _structure_values(document) if structure_phase else _review_values(document)
+    _write_review_row(sheet, 1, headers)
+    for row_number, document in enumerate(documents, start=2):
+        _write_review_row(
+            sheet,
+            row_number,
+            _structure_values(document) if structure_phase else _review_values(document),
         )
     sheet.freeze_panes = "A2"
     last_column = "J" if structure_phase else "K"
@@ -503,6 +514,17 @@ def import_catalog_review(
     file_id: str,
     content: bytes,
 ) -> dict[str, Any]:
+    batch = session.get(CleaningBatch, batch_id)
+    file_row = session.scalar(
+        select(CleaningFile).where(
+            CleaningFile.id == file_id,
+            CleaningFile.batch_id == batch_id,
+        )
+    )
+    if batch is None or file_row is None or batch.knowledge_base_code != "course":
+        raise ValueError("课程目录清洗文件不存在")
+    if batch.strategy_code != "course_route_catalog":
+        raise ValueError("审核工作簿只适用于课程目录清洗")
     rows = _read_review_rows(content)
     headers = [str(value or "") for value in rows[0]] if rows else []
     if headers == STRUCTURE_REVIEW_HEADERS:

@@ -27,6 +27,14 @@ from knowledge_cleaner.consultation_rag import (
 )
 
 from ...cache import cache
+from ...cleaning_operations import (
+    conservative_cost,
+    mark_succeeded,
+    operation_marker_name,
+    prepare_operation,
+    prompt_input_upper_bound,
+    send_admitted_operation,
+)
 from ...config import get_settings
 from ...course_import import _course_text, _route_text
 from ...db import SessionLocal
@@ -37,6 +45,7 @@ from ...model_cleaning import (
     PromptRequest,
     batch_request_line,
     build_custom_id,
+    build_model_request_body,
     build_prompt_messages,
     choose_call_mode,
     get_provider_batch_ids,
@@ -436,6 +445,10 @@ def _realtime_chat(
     *,
     model: str,
     repair_hint: str = "",
+    session=None,
+    model_task: ModelCleaningTask | None = None,
+    generation: int = 0,
+    ordinal: int = 0,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     token_cost = _estimated_tokens(request) + 500
     while True:
@@ -446,7 +459,117 @@ def _realtime_chat(
         if wait_seconds <= 0:
             break
         time.sleep(min(60, wait_seconds))
-    return client.chat_json(build_prompt_messages(request, repair_hint=repair_hint), model=model)
+    messages = build_prompt_messages(request, repair_hint=repair_hint)
+    if session is None or model_task is None:
+        return client.chat_json(messages, model=model)
+    body = build_model_request_body(messages, model=model)
+    request_fingerprint = hashlib.sha256(
+        json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    (
+        price_version,
+        effective_date,
+        valid_until,
+        input_price,
+        output_price,
+        _discount,
+    ) = _price_snapshot("realtime")
+    operation = prepare_operation(
+        session,
+        kind="bailian_realtime_call",
+        provider="bailian",
+        owner_type="model_task",
+        owner_id=model_task.id,
+        batch_id=model_task.batch_id,
+        request_fingerprint=request_fingerprint,
+        generation=generation,
+        ordinal=ordinal,
+        provider_marker=f"realtime:{model_task.id}:{request.item_id}:{generation}",
+        price_model=model,
+        price_mode="realtime",
+        input_price_per_million=Decimal(str(input_price)),
+        output_price_per_million=Decimal(str(output_price)),
+        price_version=price_version,
+        price_effective_date=effective_date,
+        price_valid_until=valid_until,
+        input_token_ceiling=prompt_input_upper_bound(messages),
+        output_token_ceiling=body["max_tokens"],
+    )
+    response = send_admitted_operation(
+        session,
+        operation,
+        daily_limit=Decimal(str(settings.cleaning_daily_budget_yuan)),
+        sender=lambda: client.chat_json(messages, model=model),
+    )
+    if response is None:
+        raise ModelNoResponseError("模型操作已由其他 worker 占用，禁止重复发送")
+    payload, usage = response
+    actual_cost = conservative_cost(
+        input_tokens=int(usage.get("input_tokens") or 0),
+        output_tokens=int(usage.get("output_tokens") or 0),
+        input_rate=Decimal(str(input_price)),
+        output_rate=Decimal(str(output_price)),
+    )
+    usage_valid = (
+        isinstance(usage, dict)
+        and usage.get("usage_complete") is True
+        and "input_tokens" in usage
+        and "output_tokens" in usage
+        and isinstance(usage["input_tokens"], int)
+        and isinstance(usage["output_tokens"], int)
+        and usage["input_tokens"] >= 0
+        and usage["output_tokens"] >= 0
+    )
+    if usage_valid:
+        mark_succeeded(session, operation, actual_cost=actual_cost)
+    else:
+        logger.warning("model response missing complete usage; retaining operation hold")
+    session.commit()
+    return payload, usage
+
+
+def _batch_artifact_bounds(path: Path) -> tuple[str, int, int, int]:
+    """Return artifact fingerprint, request count and exact canonical ceilings."""
+
+    digest = hashlib.sha256()
+    input_ceiling = 0
+    output_ceiling = 0
+    request_count = 0
+    for raw_line in path.read_bytes().splitlines(keepends=True):
+        digest.update(raw_line)
+        if not raw_line.strip():
+            continue
+        item = json.loads(raw_line)
+        body = item.get("body") or {}
+        messages = body.get("messages") or []
+        input_ceiling += prompt_input_upper_bound(messages)
+        output_ceiling += int(body.get("max_tokens") or 12000)
+        request_count += 1
+    return digest.hexdigest(), request_count, input_ceiling, output_ceiling
+
+
+def _send_provider_operation(
+    session,
+    operation,
+    *,
+    sender,
+    resource_id: str | None = None,
+):
+    value = send_admitted_operation(
+        session,
+        operation,
+        daily_limit=Decimal(str(settings.cleaning_daily_budget_yuan)),
+        sender=sender,
+    )
+    if value is None:
+        if operation.state == "succeeded" and operation.provider_resource_id:
+            return operation.provider_resource_id
+        raise ModelNoResponseError("清洗操作已由其他 worker 占用，禁止重复发送")
+    mark_succeeded(session, operation, provider_resource_id=resource_id or str(value))
+    session.commit()
+    return value
 
 
 def _validation_error_entries(exc: Exception) -> list[dict[str, str]]:
@@ -763,6 +886,28 @@ def maybe_plan_model_task(batch_id: str) -> str | None:
             .with_for_update()
         )
         if batch is None:
+            return None
+        from ...cleaning import is_disabled_course_scope
+
+        if is_disabled_course_scope(
+            strategy_code=batch.strategy_code,
+            knowledge_base_code=batch.knowledge_base_code,
+        ):
+            for file_row in batch.files:
+                for document in file_row.documents:
+                    if document.status not in {"succeeded", "completed", "excluded"}:
+                        document.status = "failed"
+                        document.stage = "failed"
+                        document.error_code = "STRATEGY_DISABLED"
+                        document.error_message = "课程与学习路线清洗入口已关闭"
+                        document.retryable = False
+                from .cleaning import _refresh_file_state
+
+                _refresh_file_state(session, file_row.id, commit=False)
+            from .cleaning import _finish_batch
+
+            _finish_batch(session, batch.id)
+            session.commit()
             return None
         # A concurrent file worker may still be parsing. Wait for its final
         # call rather than pricing an incomplete candidate set.
@@ -1841,6 +1986,13 @@ def _plan_post_publication_unlocked(session, batch_id: str) -> list[str]:
     batch = session.get(CleaningBatch, batch_id)
     if batch is None:
         raise ValueError("模型分片规划缺少清洗批次")
+    from ...cleaning import is_disabled_course_scope
+
+    if is_disabled_course_scope(
+        strategy_code=batch.strategy_code,
+        knowledge_base_code=batch.knowledge_base_code,
+    ):
+        return []
     files = list(
         session.scalars(
             # Reconcile and model completion can both attempt to plan the
@@ -2331,6 +2483,33 @@ def _finish_model_task(task_id: str) -> None:
             session.commit()
 
 
+def _terminalize_disabled_model_task(session, task: ModelCleaningTask, batch: CleaningBatch) -> None:
+    """Close retired course work without touching provider state."""
+
+    task.status = "failed"
+    task.last_error = "STRATEGY_DISABLED"
+    task.lease_token = None
+    task.lease_expires_at = None
+    for file_row in session.scalars(
+        select(CleaningFile).where(CleaningFile.batch_id == batch.id)
+    ):
+        for document in session.scalars(
+            select(CleaningDocument).where(CleaningDocument.file_id == file_row.id)
+        ):
+            if document.status not in {"succeeded", "completed", "excluded"}:
+                document.status = "failed"
+                document.stage = "failed"
+                document.error_code = "STRATEGY_DISABLED"
+                document.error_message = "课程与学习路线清洗入口已关闭"
+                document.retryable = False
+        from .cleaning import _refresh_file_state
+
+        _refresh_file_state(session, file_row.id, commit=False)
+    from .cleaning import _finish_batch
+
+    _finish_batch(session, batch.id)
+
+
 @celery_app.task(
     name="ai_management.process_realtime_model_task",
     bind=True,
@@ -2342,7 +2521,6 @@ def process_realtime_model_task(self, task_id: str) -> bool:
     fallback_pending_ids: list[str] = []
     fallback_shard_ids: list[str] = []
     try:
-        client = _client()
         with SessionLocal() as session:
             task = session.get(ModelCleaningTask, task_id)
             if task is None or task.status not in {"queued", "running"}:
@@ -2350,6 +2528,16 @@ def process_realtime_model_task(self, task_id: str) -> bool:
             batch = session.get(CleaningBatch, task.batch_id)
             if batch is None:
                 return False
+            from ...cleaning import is_disabled_course_scope
+
+            if is_disabled_course_scope(
+                strategy_code=batch.strategy_code,
+                knowledge_base_code=batch.knowledge_base_code,
+            ):
+                _terminalize_disabled_model_task(session, task, batch)
+                session.commit()
+                return False
+            client = _client()
             now = datetime.now(timezone.utc)
             token = uuid.uuid4().hex
             claimed = session.execute(
@@ -2396,7 +2584,14 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                             prompt_version=task.prompt_version,
                         )
                         session.commit()
-                        payload, item_usage = _realtime_chat(client, request, model=task.model)
+                        payload, item_usage = _realtime_chat(
+                            client,
+                            request,
+                            model=task.model,
+                            session=session,
+                            model_task=task,
+                            ordinal=document.sequence,
+                        )
                         _apply_model_payload(
                             document,
                             batch.strategy_code,
@@ -2429,7 +2624,14 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 prompt_version=task.prompt_version,
                             )
                             session.commit()
-                            payload, item_usage = _realtime_chat(client, request, model=task.model)
+                            payload, item_usage = _realtime_chat(
+                                client,
+                                request,
+                                model=task.model,
+                                session=session,
+                                model_task=task,
+                                ordinal=document.sequence,
+                            )
                             _apply_model_payload(
                                 document,
                                 batch.strategy_code,
@@ -2508,6 +2710,10 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                     request,
                                     model=task.model,
                                     repair_hint=repair_hint,
+                                    session=session,
+                                    model_task=task,
+                                    generation=1,
+                                    ordinal=document.sequence,
                                 )
                                 _apply_model_payload(
                                     document,
@@ -2743,6 +2949,15 @@ def submit_batch_model_task(self, task_id: str) -> bool:
             )
             if batch is None or candidate_count != task.candidate_count:
                 raise ValueError("模型候选数量与审批快照不一致")
+            from ...cleaning import is_disabled_course_scope
+
+            if is_disabled_course_scope(
+                strategy_code=batch.strategy_code,
+                knowledge_base_code=batch.knowledge_base_code,
+            ):
+                _terminalize_disabled_model_task(session, task, batch)
+                session.commit()
+                return False
             current_fingerprint = _candidate_fingerprint(
                 _iter_documents_for_batch(session, task.batch_id),
                 task.prompt_version,
@@ -2792,7 +3007,39 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                     if task is None or task.status != "batch_uploading":
                         session.rollback()
                         return False
-                    input_id = client.upload_batch_path(str(path))
+                    artifact_fingerprint, _request_count, input_ceiling, output_ceiling = (
+                        _batch_artifact_bounds(path)
+                    )
+                    artifact_index = dict(task.result_counts or {})
+                    artifacts = dict(artifact_index.get("batch_artifacts") or {})
+                    artifacts[str(len(input_ids))] = {
+                        "path": str(path),
+                        "fingerprint": artifact_fingerprint,
+                        "request_count": _request_count,
+                        "input_token_ceiling": input_ceiling,
+                        "output_token_ceiling": output_ceiling,
+                    }
+                    artifact_index["batch_artifacts"] = artifacts
+                    task.result_counts = artifact_index
+                    session.commit()
+                    upload_operation = prepare_operation(
+                        session,
+                        kind="bailian_file_upload",
+                        provider="bailian",
+                        owner_type="model_task",
+                        owner_id=task.id,
+                        batch_id=task.batch_id,
+                        request_fingerprint=artifact_fingerprint,
+                        ordinal=len(input_ids),
+                        provider_marker=f"batch-upload:{artifact_fingerprint[:32]}",
+                        input_token_ceiling=input_ceiling,
+                        output_token_ceiling=output_ceiling,
+                    )
+                    input_id = _send_provider_operation(
+                        session,
+                        upload_operation,
+                        sender=lambda path=path: client.upload_batch_path(str(path)),
+                    )
                     input_ids.append(input_id)
                     created_input_ids.append(input_id)
                     task = session.scalar(
@@ -2815,7 +3062,34 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                         session.rollback()
                         _cleanup_cancelled_batch_input(client, task_id, input_id)
                         return False
-                    batch_id = client.create_batch(input_id)
+                    version, effective, valid_until, input_price, output_price, _discount = (
+                        _price_snapshot("batch")
+                    )
+                    create_operation = prepare_operation(
+                        session,
+                        kind="bailian_batch_create",
+                        provider="bailian",
+                        owner_type="model_task",
+                        owner_id=task.id,
+                        batch_id=task.batch_id,
+                        request_fingerprint=artifact_fingerprint,
+                        ordinal=len(batch_ids),
+                        provider_marker=f"batch-create:{artifact_fingerprint[:32]}",
+                        price_model=task.model,
+                        price_mode="batch",
+                        input_price_per_million=Decimal(str(input_price)),
+                        output_price_per_million=Decimal(str(output_price)),
+                        price_version=version,
+                        price_effective_date=effective,
+                        price_valid_until=valid_until,
+                        input_token_ceiling=input_ceiling,
+                        output_token_ceiling=output_ceiling,
+                    )
+                    batch_id = _send_provider_operation(
+                        session,
+                        create_operation,
+                        sender=lambda: client.create_batch(input_id),
+                    )
                     batch_ids.append(batch_id)
                     created_batch_ids.append(batch_id)
                     task.provider_batch_ids = list(batch_ids)
@@ -3570,6 +3844,10 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 request,
                                 model=task.model,
                                 repair_hint=repair_hint,
+                                session=session,
+                                model_task=task,
+                                generation=1,
+                                ordinal=document.sequence,
                             )
                             if abort_if_model_task_cancelled(expected_status="validating"):
                                 return False
@@ -3666,7 +3944,40 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 "validating",
                             }:
                                 return abort_cancelled_repair_submission()
-                            input_id = client.upload_batch_path(str(path))
+                            artifact_fingerprint, _request_count, input_ceiling, output_ceiling = (
+                                _batch_artifact_bounds(path)
+                            )
+                            artifact_index = dict(task.result_counts or {})
+                            artifacts = dict(artifact_index.get("repair_batch_artifacts") or {})
+                            artifacts[str(len(retry_input_ids))] = {
+                                "path": str(path),
+                                "fingerprint": artifact_fingerprint,
+                                "request_count": _request_count,
+                                "input_token_ceiling": input_ceiling,
+                                "output_token_ceiling": output_ceiling,
+                            }
+                            artifact_index["repair_batch_artifacts"] = artifacts
+                            task.result_counts = artifact_index
+                            session.commit()
+                            upload_operation = prepare_operation(
+                                session,
+                                kind="bailian_file_upload",
+                                provider="bailian",
+                                owner_type="model_task",
+                                owner_id=task.id,
+                                batch_id=task.batch_id,
+                                request_fingerprint=artifact_fingerprint,
+                                generation=1,
+                                ordinal=len(retry_input_ids),
+                                provider_marker=f"repair-upload:{artifact_fingerprint[:32]}",
+                                input_token_ceiling=input_ceiling,
+                                output_token_ceiling=output_ceiling,
+                            )
+                            input_id = _send_provider_operation(
+                                session,
+                                upload_operation,
+                                sender=lambda path=path: client.upload_batch_path(str(path)),
+                            )
                             retry_input_ids.append(input_id)
                             created_repair_input_ids.append(input_id)
                             task = session.scalar(
@@ -3691,7 +4002,35 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 "validating",
                             }:
                                 return abort_cancelled_repair_submission()
-                            retry_batch_id = client.create_batch(input_id)
+                            version, effective, valid_until, input_price, output_price, _discount = (
+                                _price_snapshot("batch")
+                            )
+                            create_operation = prepare_operation(
+                                session,
+                                kind="bailian_batch_create",
+                                provider="bailian",
+                                owner_type="model_task",
+                                owner_id=task.id,
+                                batch_id=task.batch_id,
+                                request_fingerprint=artifact_fingerprint,
+                                generation=1,
+                                ordinal=len(retry_batch_ids),
+                                provider_marker=f"repair-create:{artifact_fingerprint[:32]}",
+                                price_model=task.model,
+                                price_mode="batch",
+                                input_price_per_million=Decimal(str(input_price)),
+                                output_price_per_million=Decimal(str(output_price)),
+                                price_version=version,
+                                price_effective_date=effective,
+                                price_valid_until=valid_until,
+                                input_token_ceiling=input_ceiling,
+                                output_token_ceiling=output_ceiling,
+                            )
+                            retry_batch_id = _send_provider_operation(
+                                session,
+                                create_operation,
+                                sender=lambda: client.create_batch(input_id),
+                            )
                             retry_batch_ids.append(retry_batch_id)
                             created_repair_batch_ids.append(retry_batch_id)
                             task = session.scalar(
@@ -3961,11 +4300,6 @@ def publish_dify_shard(self, shard_id: str) -> bool:
 
     from knowledge_cleaner.dify import DifyKnowledgeClient
 
-    now_hour = datetime.now(ZoneInfo("Asia/Shanghai")).hour
-    if not (
-        settings.dify_publish_window_start_hour <= now_hour < settings.dify_publish_window_end_hour
-    ):
-        raise self.retry(countdown=900, max_retries=None)
     client: DifyKnowledgeClient | None = None
     created_id = ""
     cleanup_dataset_id = ""
@@ -3982,6 +4316,34 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                     selectinload(DifyPublicationShard.documents),
                 )
             )
+            from ...cleaning import is_disabled_course_scope
+
+            if shard is None:
+                return False
+            if (
+                shard.file is not None
+                and shard.status not in {"succeeded", "completed", "excluded"}
+                and is_disabled_course_scope(
+                    strategy_code=shard.file.batch.strategy_code,
+                    knowledge_base_code=shard.file.batch.knowledge_base_code,
+                )
+            ):
+                shard.status = "failed"
+                shard.last_error = "STRATEGY_DISABLED"
+                for document in shard.documents:
+                    if document.status not in {"succeeded", "completed", "excluded"}:
+                        document.status = "failed"
+                        document.stage = "failed"
+                        document.error_code = "STRATEGY_DISABLED"
+                        document.error_message = "课程与学习路线清洗入口已关闭"
+                        document.retryable = False
+                session.commit()
+                return False
+            now_hour = datetime.now(ZoneInfo("Asia/Shanghai")).hour
+            if not (
+                settings.dify_publish_window_start_hour <= now_hour < settings.dify_publish_window_end_hour
+            ):
+                raise self.retry(countdown=900, max_retries=None)
             # Only a pending shard may be claimed.  A second queued delivery
             # must not republish a shard already being indexed; the
             # maintenance watchdog resets genuinely stale indexing rows back
@@ -4047,22 +4409,49 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                 shard.shard_index,
                 split=True,
             )
+            marker = hashlib.sha256(
+                f"dify:{shard.id}:{shard.content_sha256}".encode("utf-8")
+            ).hexdigest()[:32]
+            remote_name = operation_marker_name(remote_name, marker)
             chunking = dict((shard.metadata_json or {}).get("chunking") or {})
-            document_id, dify_batch_id = client.create_document(
-                remote_name,
-                shard.markdown,
-                doc_form=str(chunking.get("doc_form") or "hierarchical_model"),
-                process_mode=str(chunking.get("process_mode") or "hierarchical"),
-                parent_mode=str(chunking.get("parent_mode") or "paragraph"),
-                parent_separator=chunking.get("parent_separator", "<<<DIFY_PARENT>>>"),
-                parent_max_tokens=int(
-                    chunking.get("parent_max_tokens") or settings.dify_parent_max_tokens
-                ),
-                child_separator=chunking.get("child_separator", "<<<DIFY_CHILD>>>"),
-                child_max_tokens=int(chunking.get("child_max_tokens") or 800),
-                parent_chunk_overlap=int(chunking.get("parent_chunk_overlap") or 0),
-                child_chunk_overlap=int(chunking.get("child_chunk_overlap") or 0),
+            operation = prepare_operation(
+                session,
+                kind="dify_document_create",
+                provider="dify",
+                owner_type="publication_shard",
+                owner_id=shard.id,
+                batch_id=shard.file.batch_id,
+                request_fingerprint=shard.content_sha256,
+                provider_marker=marker,
             )
+            response = send_admitted_operation(
+                session,
+                operation,
+                daily_limit=Decimal("0"),
+                sender=lambda: client.create_document(
+                    remote_name,
+                    shard.markdown,
+                    doc_form=str(chunking.get("doc_form") or "hierarchical_model"),
+                    process_mode=str(chunking.get("process_mode") or "hierarchical"),
+                    parent_mode=str(chunking.get("parent_mode") or "paragraph"),
+                    parent_separator=chunking.get("parent_separator", "<<<DIFY_PARENT>>>"),
+                    parent_max_tokens=int(
+                        chunking.get("parent_max_tokens") or settings.dify_parent_max_tokens
+                    ),
+                    child_separator=chunking.get("child_separator", "<<<DIFY_CHILD>>>"),
+                    child_max_tokens=int(chunking.get("child_max_tokens") or 800),
+                    parent_chunk_overlap=int(chunking.get("parent_chunk_overlap") or 0),
+                    child_chunk_overlap=int(chunking.get("child_chunk_overlap") or 0),
+                ),
+            )
+            if response is None:
+                if operation.state != "succeeded" or not operation.provider_resource_id:
+                    raise RuntimeError("Dify分片创建操作已被占用且未完成，禁止重复创建")
+                document_id, dify_batch_id = operation.provider_resource_id, ""
+            else:
+                document_id, dify_batch_id = response
+                mark_succeeded(session, operation, provider_resource_id=document_id)
+                session.commit()
             created_id = document_id
             # Keep the previous published ID authoritative until the new
             # document is fully verified.  The pending ID and replacement
@@ -4073,12 +4462,13 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                 shard_metadata["_replacement_document_id"] = replaced_document_id
             shard.metadata_json = shard_metadata
             session.commit()
-            client.wait_for_indexing(
-                dify_batch_id,
-                document_id=document_id,
-                timeout_seconds=1800,
-                interval=2,
-            )
+            if dify_batch_id:
+                client.wait_for_indexing(
+                    dify_batch_id,
+                    document_id=document_id,
+                    timeout_seconds=1800,
+                    interval=2,
+                )
             structure = client.verify_document_structure(
                 document_id,
                 parent_mode="paragraph",
