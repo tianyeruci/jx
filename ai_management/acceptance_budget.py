@@ -50,7 +50,10 @@ class AcceptanceBudget:
 
     @classmethod
     def from_snapshot(cls, snapshot: dict[str, object], *, fallback_max: object) -> "AcceptanceBudget":
-        maximum = _money(snapshot.get("max_yuan", fallback_max))
+        maximum = min(
+            _money(snapshot.get("max_yuan", fallback_max)),
+            _money(fallback_max),
+        )
         spent = _money(snapshot.get("spent_yuan", "0"))
         if spent > maximum:
             raise ValueError("验收预算镜像已超过上限")

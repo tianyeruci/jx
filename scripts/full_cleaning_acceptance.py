@@ -819,6 +819,7 @@ class AcceptanceRunner:
                 "build_version": str(settings.build_version),
                 "input_inventory_sha256": input_fingerprint,
             },
+            "direction_baseline_codes": [],
             "budget": {
                 "max_yuan": f"{AcceptanceBudget.from_settings(settings).max_yuan:.2f}",
                 "spent_yuan": "0.00",
@@ -843,6 +844,7 @@ class AcceptanceRunner:
             for key, value in (self._manifest["budget"].get("approval_intents") or {}).items()
             if isinstance(value, dict) and value.get("reserved")
         )
+        self._approval_session_intents: set[str] = set()
         try:
             self.client = httpx.Client(
                 base_url=base_url,
@@ -880,20 +882,30 @@ class AcceptanceRunner:
             "model_batch_approvals": 0,
             "acceptance_budget": {
                 "max_yuan": f"{self.budget.max_yuan:.2f}",
-                "spent_yuan": "0.00",
-                "remaining_yuan": f"{self.budget.max_yuan:.2f}",
+                "spent_yuan": f"{self.budget.spent_yuan:.2f}",
+                "remaining_yuan": f"{self.budget.remaining_yuan:.2f}",
             },
         }
         self._write_manifest()
         try:
-            self._initial_direction_codes = self._direction_codes()
+            baseline = self._manifest.get("direction_baseline_codes")
+            if isinstance(baseline, list) and baseline:
+                self._initial_direction_codes = set(str(item) for item in baseline)
+            elif self._manifest["targets"].get("direction_codes"):
+                raise RuntimeError("验收 manifest 缺少方向基线，拒绝继续清理")
+            elif self._course_dataset_enabled():
+                self._initial_direction_codes = self._direction_codes()
+                self._manifest["direction_baseline_codes"] = sorted(self._initial_direction_codes)
+            else:
+                self._initial_direction_codes = set()
+                self._manifest["direction_baseline_codes"] = []
         except Exception:
             self.client.close()
             for client in self.knowledge_clients.values():
                 client.close()
             self._manifest_lock.release()
             raise
-        self._manifest["targets"]["direction_codes"] = sorted(self._initial_direction_codes)
+        self._manifest["budget"].update(self.budget.snapshot())
         self._write_manifest()
 
     def close(self) -> None:
@@ -931,6 +943,13 @@ class AcceptanceRunner:
                 or identity.get("input_inventory_sha256") != input_fingerprint
             ):
                 raise ValueError("验收 manifest 与当前目标、构建或输入不匹配")
+            baseline = payload.get("direction_baseline_codes")
+            if baseline is None:
+                if (payload.get("targets") or {}).get("direction_codes"):
+                    raise ValueError("验收 manifest 缺少方向基线")
+                payload["direction_baseline_codes"] = []
+            elif not isinstance(baseline, list) or any(not isinstance(item, str) for item in baseline):
+                raise ValueError("验收 manifest 方向基线格式无效")
             budget = payload.get("budget")
             if not isinstance(budget, dict):
                 raise ValueError("验收 manifest 缺少预算镜像")
@@ -1018,6 +1037,8 @@ class AcceptanceRunner:
         self._write_manifest()
 
     def _direction_codes(self) -> set[str]:
+        if not self._course_dataset_enabled():
+            return set()
         response = self.client.get("/internal/v1/admin/knowledge-bases/course/catalog-directions")
         if response.status_code != 200:
             raise RuntimeError("cannot read course catalog directions")
@@ -1027,6 +1048,12 @@ class AcceptanceRunner:
             for item in payload.get("items") or []
             if item.get("code")
         }
+
+    def _course_dataset_enabled(self) -> bool:
+        return bool(
+            self.settings.dify_course_dataset_id
+            and getattr(self.settings, "course_catalog_auto_publish", True)
+        )
 
     def _upload(
         self,
@@ -1141,6 +1168,11 @@ class AcceptanceRunner:
             if not task_id or not fingerprint:
                 raise RuntimeError("model batch approval payload is incomplete")
             prior = self._approval_intent(task_id)
+            if prior and prior.get("status") == "intent" and task_id not in self._approval_session_intents:
+                prior["status"] = "unknown"
+                self._manifest["budget"].setdefault("unknown_holds", {})[task_id] = True
+                self._persist_budget()
+                raise RuntimeError("model batch approval intent was recovered; refusing automatic retry")
             if prior and prior.get("status") in {"unknown", "submitted", "approved"}:
                 if prior.get("fingerprint") != fingerprint:
                     raise RuntimeError("model batch approval candidate changed after persisted intent")
@@ -1157,6 +1189,7 @@ class AcceptanceRunner:
                     "reserved": True,
                     "estimated_yuan": f"{reserved:.2f}",
                 }
+                self._approval_session_intents.add(task_id)
                 self._persist_budget()
                 self.report["acceptance_budget"] = {
                     "max_yuan": f"{self.budget.max_yuan:.2f}",
