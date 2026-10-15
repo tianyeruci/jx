@@ -84,7 +84,7 @@ def _workflow_stream(
         for item in client.stream_workflow(inputs=inputs, user=anonymous_user):
             task_id = str(item.get("task_id") or task_id)
             event_name = str(item.get("event") or "")
-            data = item.get("data") or {}
+            data = item["data"] if "data" in item else {}
             if not isinstance(data, dict):
                 raise ServiceError(
                     "DIFY_RESPONSE_INVALID",
@@ -116,6 +116,15 @@ def _workflow_stream(
                     yield emit("answer_delta", {"delta": delta})
             elif event_name == "workflow_finished":
                 status = str(data.get("status") or item.get("status") or "succeeded").lower()
+                if status == "stopped" and cache.get_json(
+                    f"ai:tool-task-stopped:{task_id}:{anonymous_user}"
+                ):
+                    terminal_received = True
+                    yield emit(
+                        "message_end",
+                        {"request_id": request_id, "task_id": task_id or None, "status": "stopped"},
+                    )
+                    return
                 if status in {"failed", "stopped", "error"}:
                     raise ServiceError(
                         "DIFY_UNAVAILABLE",
@@ -157,6 +166,15 @@ def _workflow_stream(
                 "workflow_failed",
                 "workflow_stopped",
             }:
+                if event_name == "workflow_stopped" and cache.get_json(
+                    f"ai:tool-task-stopped:{task_id}:{anonymous_user}"
+                ):
+                    terminal_received = True
+                    yield emit(
+                        "message_end",
+                        {"request_id": request_id, "task_id": task_id or None, "status": "stopped"},
+                    )
+                    return
                 raise ServiceError(
                     "DIFY_UNAVAILABLE",
                     "内容生成失败，请稍后重试",
@@ -186,6 +204,18 @@ def _workflow_stream(
                 "message": exc.message,
                 "request_id": request_id,
                 "retryable": exc.retryable,
+            },
+        )
+        return
+    except Exception:
+        logger.exception("tool workflow stream failed")
+        yield emit(
+            "error",
+            {
+                "code": "DIFY_UNAVAILABLE",
+                "message": "内容生成失败，请稍后重试",
+                "request_id": request_id,
+                "retryable": True,
             },
         )
         return
@@ -253,12 +283,14 @@ def _chat_stream(
         # this generator acquires the lock. Re-query inside the lock so a
         # deleted session becomes a deterministic SSE 404 instead of HTTP 500.
         fresh = session.scalar(
-            select(ToolConversation).where(
+            select(ToolConversation)
+            .where(
                 ToolConversation.id == row.id,
                 ToolConversation.user_hash == row.user_hash,
                 ToolConversation.kind == row.kind,
                 ToolConversation.status == "active",
-            ).execution_options(populate_existing=True)
+            )
+            .execution_options(populate_existing=True)
         )
         if fresh is None:
             yield emit(
@@ -278,7 +310,7 @@ def _chat_stream(
             conversation_id=row.dify_conversation_id,
             inputs=inputs,
         ):
-            data = item.get("data") or {}
+            data = item["data"] if "data" in item else {}
             if not isinstance(data, dict):
                 raise ServiceError(
                     "DIFY_RESPONSE_INVALID",
@@ -300,6 +332,15 @@ def _chat_stream(
                 yield emit("answer_delta", {"delta": delta})
             if event in {"message_end", "message_finished"}:
                 status = str(data.get("status") or item.get("status") or "completed").lower()
+                if status == "stopped" and cache.get_json(
+                    f"ai:tool-task-stopped:{task_id}:{anonymous_user}"
+                ):
+                    terminal_received = True
+                    yield emit(
+                        "message_end",
+                        {"request_id": request_id, "task_id": task_id or None, "status": "stopped"},
+                    )
+                    return
                 if status in {"failed", "stopped", "error"}:
                     raise ServiceError(
                         "DIFY_UNAVAILABLE",
@@ -349,6 +390,18 @@ def _chat_stream(
                 "message": exc.message,
                 "request_id": request_id,
                 "retryable": exc.retryable,
+            },
+        )
+        return
+    except Exception:
+        logger.exception("tool chat stream failed")
+        yield emit(
+            "error",
+            {
+                "code": "DIFY_UNAVAILABLE",
+                "message": "内容生成失败，请稍后重试",
+                "request_id": request_id,
+                "retryable": True,
             },
         )
         return
@@ -469,15 +522,16 @@ def stop_tool(
         )
         client = DifyAppClient(settings.dify_url, app_key)
         if mapping.get("transport") == "workflow":
-            return client.stop_workflow(task_id, anonymous_user)
-        return client.stop_chat(task_id, anonymous_user)
-    for key in (settings.dify_moments_app_api_key, settings.dify_writing_app_api_key):
-        try:
-            client = DifyAppClient(settings.dify_url, key)
-            try:
-                return client.stop_workflow(task_id, anonymous_user)
-            except Exception:
-                return client.stop_chat(task_id, anonymous_user)
-        except Exception:
-            continue
-    raise ServiceError("DIFY_UNAVAILABLE", "未找到可停止的任务", 404, False)
+            result = client.stop_workflow(task_id, anonymous_user)
+        else:
+            result = client.stop_chat(task_id, anonymous_user)
+        cache.set_json(
+            f"ai:tool-task-stopped:{task_id}:{anonymous_user}",
+            {"entry": mapping.get("entry"), "user": anonymous_user, "status": "stopped"},
+            ttl=600,
+        )
+        return result
+    # Cache loss removes the only short-lived ownership proof.  Never probe
+    # both applications because a caller-supplied task ID is not sufficient
+    # evidence that either external task belongs to this user.
+    raise ServiceError("VALIDATION_ERROR", "未找到可停止的任务", 404, False)

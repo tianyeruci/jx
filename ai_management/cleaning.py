@@ -33,6 +33,7 @@ from knowledge_cleaner.sources import (
 
 from .activity_cleaning import ActivityCleaningStrategy
 from .cache import cache
+from .cleaning_operations import acceptance_run_limit
 from .config import get_settings
 from .db import SessionLocal, get_session
 from .errors import ServiceError
@@ -41,6 +42,8 @@ from .models import (
     CleaningBatch,
     CleaningDocument,
     CleaningFile,
+    CleaningOperation,
+    DifyPublicationShard,
     ModelCleaningTask,
     utcnow,
 )
@@ -99,6 +102,121 @@ def _reject_disabled_course_write(*, strategy_code: str, knowledge_base_code: st
             "课程与学习路线清洗入口已关闭",
             409,
             False,
+        )
+
+
+def is_batch_active(session: Session, batch: CleaningBatch) -> bool:
+    """Central capacity predicate; unknown nonterminal state stays active."""
+    if batch.status not in {
+        "partially_completed",
+        "completed",
+        "failed",
+        "review_required",
+        "mixed",
+    }:
+        return True
+    file_terminal = {"succeeded", "excluded", "review_required", "failed", "mixed"}
+    document_terminal = {"succeeded", "excluded", "review_required", "failed"}
+    shard_terminal = {"succeeded", "failed"}
+    if (
+        session.scalar(
+            select(CleaningFile.id).where(
+                CleaningFile.batch_id == batch.id, ~CleaningFile.status.in_(file_terminal)
+            )
+        )
+        is not None
+    ):
+        return True
+    if (
+        session.scalar(
+            select(CleaningDocument.id)
+            .join(CleaningFile)
+            .where(
+                CleaningFile.batch_id == batch.id, ~CleaningDocument.status.in_(document_terminal)
+            )
+        )
+        is not None
+    ):
+        return True
+    if (
+        session.scalar(
+            select(DifyPublicationShard.id)
+            .join(CleaningFile)
+            .where(
+                CleaningFile.batch_id == batch.id, ~DifyPublicationShard.status.in_(shard_terminal)
+            )
+        )
+        is not None
+    ):
+        return True
+    if (
+        session.scalar(
+            select(ModelCleaningTask.id).where(
+                ModelCleaningTask.batch_id == batch.id,
+                ~ModelCleaningTask.status.in_(("failed", "cancelled", "superseded", "completed")),
+            )
+        )
+        is not None
+    ):
+        return True
+    for task in session.scalars(
+        select(ModelCleaningTask).where(ModelCleaningTask.batch_id == batch.id)
+    ):
+        terminal = (task.result_counts or {}).get("provider_terminal_batches") or {}
+        provider_ids = set(task.provider_batch_ids or [])
+        if task.provider_batch_id:
+            provider_ids.add(task.provider_batch_id)
+        if provider_ids and not isinstance(terminal, dict):
+            return True
+        for provider_id in provider_ids:
+            value = terminal.get(provider_id)
+            if not isinstance(value, dict) or str(value.get("status") or "") not in {
+                "completed",
+                "failed",
+                "cancelled",
+                "expired",
+            }:
+                return True
+    if (
+        session.scalar(
+            select(CleaningOperation.id).where(
+                CleaningOperation.batch_id == batch.id,
+                CleaningOperation.kind != "legacy_owner_guard",
+                (
+                    (CleaningOperation.state.in_(("prepared", "sending", "unknown")))
+                    | (CleaningOperation.cost_state == "held")
+                    | (
+                        (CleaningOperation.state == "succeeded")
+                        & CleaningOperation.business_applied_at.is_(None)
+                    )
+                ),
+            )
+        )
+        is not None
+    ):
+        return True
+    return False
+
+
+def _assert_reopen_capacity(session: Session, batch_id: str) -> None:
+    """Serialize a reopen with upload admission before mutating children."""
+    _admission_lock(session)
+    rows = list(session.scalars(select(CleaningBatch).order_by(CleaningBatch.id).with_for_update()))
+    target = next((row for row in rows if row.id == batch_id), None)
+    if target is None:
+        raise ServiceError("VALIDATION_ERROR", "清洗批次不存在", 404, False)
+    if is_batch_active(session, target):
+        return
+    active_count = sum(1 for row in rows if row.id != batch_id and is_batch_active(session, row))
+    if active_count >= get_settings().max_active_cleaning_batches:
+        raise ServiceError("RESOURCE_EXHAUSTED", "清洗批次并发容量不足，已拒绝重新激活", 429, True)
+
+
+def _admission_lock(session: Session) -> None:
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": "ai-cleaning-admission"},
         )
 
 
@@ -2265,6 +2383,8 @@ async def create_cleaning_batch(
     knowledge_base_code: str = Form(...),
     upload_mode: str = Form(default="cleaned"),
     common_metadata: str = Form(default="{}"),
+    acceptance_run_id: str | None = None,
+    acceptance_run_fingerprint: str | None = None,
     files: list[UploadFile] = File(...),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
@@ -2275,6 +2395,10 @@ async def create_cleaning_batch(
         knowledge_base_code=knowledge_base_code,
     )
     settings = get_settings()
+    try:
+        acceptance_limit = acceptance_run_limit(settings.acceptance_cleaning_budget_max_yuan)
+    except ValueError as exc:
+        raise ServiceError("VALIDATION_ERROR", "验收预算上限非法", 422, False) from exc
     max_batch_bytes = settings.max_upload_batch_mb * 1024 * 1024
     disk_free = shutil.disk_usage(settings.upload_root.resolve()).free
     reserve = settings.upload_disk_reserve_mb * 1024 * 1024
@@ -2312,20 +2436,11 @@ async def create_cleaning_batch(
     # to disk, while Celery workers consume at a bounded queue concurrency.
     # Lock active rows on PostgreSQL so concurrent API requests cannot both
     # pass the same capacity check.
-    if session.bind is not None and session.bind.dialect.name == "postgresql":
-        session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-            {"lock_key": "ai-cleaning-admission"},
-        )
-    active_batch_ids = session.scalars(
-        select(CleaningBatch.id)
-        .where(
-            CleaningBatch.status.in_(
-                ["accepted", "processing", "awaiting_model", "model_processing", "publishing"]
-            )
-        )
-        .with_for_update()
-    ).all()
+    _admission_lock(session)
+    candidate_batches = list(
+        session.scalars(select(CleaningBatch).order_by(CleaningBatch.id).with_for_update())
+    )
+    active_batch_ids = [row.id for row in candidate_batches if is_batch_active(session, row)]
     if len(active_batch_ids) >= settings.max_active_cleaning_batches:
         raise ServiceError(
             "RESOURCE_EXHAUSTED",
@@ -2379,6 +2494,22 @@ async def create_cleaning_batch(
             False,
         )
 
+    if (acceptance_run_id is None) != (acceptance_run_fingerprint is None):
+        raise ServiceError("VALIDATION_ERROR", "验收运行身份与指纹必须成对提供", 422, False)
+    if acceptance_run_id is not None:
+        if not re.fullmatch(r"cleaning-[0-9a-f]{32}", acceptance_run_id) or not re.fullmatch(
+            r"[0-9a-f]{64}", acceptance_run_fingerprint or ""
+        ):
+            raise ServiceError("VALIDATION_ERROR", "验收运行身份格式无效", 422, False)
+    private_run = (
+        {
+            "id": acceptance_run_id,
+            "fingerprint": acceptance_run_fingerprint,
+            "limit_yuan": str(acceptance_limit),
+        }
+        if acceptance_run_id is not None
+        else None
+    )
     batch = CleaningBatch(
         strategy_code=strategy_code if upload_mode == "cleaned" else "raw_upload",
         knowledge_base_code=knowledge_base_code,
@@ -2392,6 +2523,7 @@ async def create_cleaning_batch(
                 if upload_mode == "cleaned"
                 else {"enabled": False, "min_chars": 0, "force_review": False}
             ),
+            **({"_acceptance_run": private_run} if private_run else {}),
         },
         build_version=settings.build_version,
         spec_revision=settings.cleaning_spec_revision,
@@ -2650,6 +2782,7 @@ def retry_cleaning_file(
     file_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
+    _assert_reopen_capacity(session, batch_id)
     row = session.scalar(
         select(CleaningFile).where(
             CleaningFile.id == file_id,
@@ -2708,6 +2841,7 @@ def retry_cleaning_file(
 def retry_cleaning_item(
     batch_id: str, file_id: str, item_id: str, session: Session
 ) -> dict[str, Any]:
+    _assert_reopen_capacity(session, batch_id)
     row = session.scalar(
         select(CleaningDocument)
         .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)
@@ -2850,6 +2984,7 @@ def review_cleaning_item(
     markdown_text: str | None,
     session: Session,
 ) -> dict[str, Any]:
+    _assert_reopen_capacity(session, batch_id)
     row = session.scalar(
         select(CleaningDocument)
         .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)

@@ -61,7 +61,7 @@ Reuse: `choose_call_mode`, existing Qwen client/request builder, Prompt version/
 
 ## 7. Contract Impact
 
-- Public API/SSE: no new fields; existing strategy discovery and answer stream remain compatible.
+- Public business API/SSE remains unchanged. Internal multipart upload optionally accepts the paired acceptance_run_id/acceptance_run_fingerprint; the server owns the run budget snapshot and ordinary callers may omit both.
 - Dify environment `ACTIVITY_MAX_RESULTS` defaults to 10 and feeds the numeric `activity_max_results` output; activity Code adds semantic intent/detail behavior but no external SSE schema change.
 - Persistent schema: the existing cleaning schema now carries source deletion generation/request timestamps, and C1 adds `cleaning_operation` with immutable per-send price/token snapshots plus migration-only `legacy_owner_guard` rows for pre-journal model tasks, documents, and publication shards. A unique `(file_id, sequence)` constraint is installed only after a duplicate self-check; existing provider IDs, usage, audit and source records remain unchanged.
 - Runtime: recent activity never schedules Batch; content strategies snapshot realtime/Batch mode at task creation.
@@ -103,6 +103,12 @@ Reuse: `choose_call_mode`, existing Qwen client/request builder, Prompt version/
 ## 10. Open Questions
 
 None
+
+## 11. 0910 审核缺陷修复补充（2026-10-15）
+
+在现有清洗域内补齐 per-send operation journal、single-attempt POST、独立 Provider callback、精确 generation ticket CLI、Batch output/error JSONL usage 结算、可续租 fenced lease 和 admission/reopen 容量临界区。prepared 快照只在未发送且 CAS 成功时刷新；unknown/缺 usage 保留 hold；业务投影与 business_applied_at 同事务。验收 runner 原子持久化 run、指纹、intent、预算镜像和 cleanup targets，服务器账本承担跨日/进程一致性。
+
+本次 bug 任务的部署边界为 YS 单项目，不沿用上方历史 Feature 的 JX/付费对照步骤，不重放历史验收。真实 PostgreSQL 并发与目标环境验证须单列证据；离线/SQLite 通过不代表已部署。未新增公共预算 API、通用 Outbox 或产品功能。当前结果见 `docs/0910代码审核进度与续接.md`。
 
 <!-- gov:implementation-approval:begin -->
 ## 13. Approval

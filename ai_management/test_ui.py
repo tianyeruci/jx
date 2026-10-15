@@ -92,7 +92,10 @@ def _valid_test_ui_password() -> bool:
         return False
     if any(marker in lowered for marker in ("change-me", "replace-with", "default")):
         return False
-    if any(hmac.compare_digest(value, secret) for secret in (INTERNAL_TOKEN, ADMIN_TOKEN, USER_HMAC_SECRET)):
+    if any(
+        hmac.compare_digest(value, secret)
+        for secret in (INTERNAL_TOKEN, ADMIN_TOKEN, USER_HMAC_SECRET)
+    ):
         return False
     return True
 

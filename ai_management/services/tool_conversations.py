@@ -142,7 +142,10 @@ def _create_locked(
                 raise ServiceError("CONFLICT", "当前会话类型不可修改，请先开启新会话", 409, False)
             return public(row)
         row = ToolConversation(
-            user_hash=user_hash(user_id), kind=kind, tool_type=tool_type, output_format=output_format
+            user_hash=user_hash(user_id),
+            kind=kind,
+            tool_type=tool_type,
+            output_format=output_format,
         )
         session.add(row)
         try:
@@ -179,7 +182,9 @@ def owned(session: Session, user_id: str, kind: str, conversation_id: str) -> To
             return row
 
 
-def _reset_locked(session: Session, user_id: str, kind: str, conversation_id: str | None = None) -> dict:
+def _reset_locked(
+    session: Session, user_id: str, kind: str, conversation_id: str | None = None
+) -> dict:
     validate_kind(kind)
     with cache.lock(conversation_lock_key(user_id, kind), ttl=600) as lock_state:
         if not lock_state.acquired:

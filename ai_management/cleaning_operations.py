@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -14,7 +15,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .models import CleaningOperation, ModelCleaningTask
+from .models import CleaningBatch, CleaningOperation, ModelCleaningTask
 
 
 class LegacyReconciliationRequired(RuntimeError):
@@ -26,14 +27,23 @@ class AdmissionResult:
     acquired: bool
     operation: CleaningOperation
 
+
 BJT = ZoneInfo("Asia/Shanghai")
 MILLION = Decimal(1_000_000)
 MONEY_QUANTUM = Decimal("0.000001")
 T = TypeVar("T")
+_RUN_ID_RE = re.compile(r"^cleaning-[0-9a-f]{32}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def operation_key(
-    *, kind: str, owner_type: str, owner_id: str, request_fingerprint: str, generation: int, ordinal: int
+    *,
+    kind: str,
+    owner_type: str,
+    owner_id: str,
+    request_fingerprint: str,
+    generation: int,
+    ordinal: int,
 ) -> str:
     raw = f"{kind}|{owner_type}|{owner_id}|{request_fingerprint}|{generation}|{ordinal}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -48,6 +58,17 @@ def _admission_day(value: datetime | None = None) -> date:
 
 def _ceil_money(value: Decimal) -> Decimal:
     return value.quantize(MONEY_QUANTUM, rounding=ROUND_CEILING)
+
+
+def acceptance_run_limit(value: object) -> Decimal:
+    """Validate and normalize the server-owned acceptance budget cap."""
+    try:
+        limit = Decimal(str(value))
+    except Exception as exc:
+        raise ValueError("验收运行预算限制非法") from exc
+    if not limit.is_finite() or limit < 0:
+        raise ValueError("验收运行预算限制非法")
+    return limit
 
 
 def conservative_cost(
@@ -66,7 +87,14 @@ def prompt_input_upper_bound(messages: list[dict[str, str]]) -> int:
 
     import json
 
-    return len(json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")) + 128
+    return (
+        len(
+            json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        )
+        + 128
+    )
 
 
 def operation_marker_name(name: str, marker: str, *, max_length: int = 300) -> str:
@@ -74,6 +102,30 @@ def operation_marker_name(name: str, marker: str, *, max_length: int = 300) -> s
     if len(suffix) >= max_length:
         raise ValueError("operation marker 超出名称上限")
     return f"{name[: max_length - len(suffix)]}{suffix}"
+
+
+def acceptance_run_snapshot(session: Session, batch_id: str | None) -> dict[str, object]:
+    """Return the server-owned acceptance identity captured on a batch."""
+    if not batch_id:
+        return {}
+    metadata = session.scalar(
+        select(CleaningBatch.common_metadata).where(CleaningBatch.id == batch_id)
+    )
+    value = (metadata or {}).get("_acceptance_run") if isinstance(metadata, dict) else None
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("验收运行快照格式非法")
+    run_id = str(value.get("id") or "")
+    fingerprint = str(value.get("fingerprint") or "")
+    limit = acceptance_run_limit(value.get("limit_yuan"))
+    if not _RUN_ID_RE.fullmatch(run_id) or not _HEX64_RE.fullmatch(fingerprint):
+        raise ValueError("验收运行身份格式非法")
+    return {
+        "acceptance_run_id": run_id,
+        "acceptance_run_fingerprint": fingerprint,
+        "acceptance_run_limit": limit,
+    }
 
 
 def dify_marker_matches(client, marker: str) -> list[dict]:
@@ -90,6 +142,47 @@ def dify_marker_matches(client, marker: str) -> list[dict]:
     return matches
 
 
+def adopt_dify_operation(session: Session, operation: CleaningOperation, client) -> str | None:
+    """Resolve one response-lost Dify create from the bounded inventory.
+
+    A zero or ambiguous inventory is deliberately left unresolved.  This
+    helper never creates, selects, or deletes a remote document.
+    """
+
+    if operation.state != "unknown" or not operation.provider_marker:
+        return None
+    matches = dify_marker_matches(client, operation.provider_marker)
+    if len(matches) != 1:
+        return None
+    resource_id = str(matches[0].get("id") or "")
+    if not resource_id:
+        return None
+    if not mark_succeeded(
+        session,
+        operation,
+        provider_resource_id=resource_id,
+    ):
+        return None
+    return resource_id
+
+
+def mark_business_applied(session: Session, operation: CleaningOperation) -> bool:
+    """Fence the operation's local business projection in the same transaction."""
+
+    result = session.execute(
+        update(CleaningOperation)
+        .where(
+            CleaningOperation.id == operation.id,
+            CleaningOperation.operation_token == operation.operation_token,
+            CleaningOperation.state == "succeeded",
+            CleaningOperation.business_applied_at.is_(None),
+        )
+        .values(business_applied_at=datetime.now(timezone.utc))
+    )
+    session.expire(operation)
+    return result.rowcount == 1
+
+
 def prepare_operation(
     session: Session,
     *,
@@ -104,7 +197,7 @@ def prepare_operation(
     provider_marker: str = "",
     price_model: str = "",
     price_mode: str = "",
-    price_currency: str = "CNY",
+    price_currency: str | None = None,
     input_price_per_million: Decimal | None = None,
     output_price_per_million: Decimal | None = None,
     price_version: str = "",
@@ -124,6 +217,27 @@ def prepare_operation(
         run_limit = Decimal(str(acceptance_run_limit))
         if not run_limit.is_finite() or run_limit < 0:
             raise ValueError("验收运行预算限制必须为有限非负数")
+    # Batch acceptance identity is server-owned.  A caller may attach the
+    # exact snapshot during the first send, but may not invent or replace it.
+    server_snapshot = acceptance_run_snapshot(session, batch_id)
+    caller_identity = any(
+        value is not None
+        for value in (acceptance_run_id, acceptance_run_fingerprint, acceptance_run_limit)
+    )
+    if server_snapshot and not caller_identity:
+        acceptance_run_id = str(server_snapshot["acceptance_run_id"])
+        acceptance_run_fingerprint = str(server_snapshot["acceptance_run_fingerprint"])
+        acceptance_run_limit = Decimal(str(server_snapshot["acceptance_run_limit"]))
+    elif server_snapshot and caller_identity:
+        if (
+            acceptance_run_id != server_snapshot["acceptance_run_id"]
+            or acceptance_run_fingerprint != server_snapshot["acceptance_run_fingerprint"]
+            or Decimal(str(acceptance_run_limit))
+            != Decimal(str(server_snapshot["acceptance_run_limit"]))
+        ):
+            raise ValueError("验收运行身份必须继承清洗批次服务端快照")
+    elif caller_identity:
+        raise ValueError("验收运行身份必须来自清洗批次服务端快照")
     guard = session.scalar(
         select(CleaningOperation).where(
             CleaningOperation.kind == "legacy_owner_guard",
@@ -131,6 +245,172 @@ def prepare_operation(
             CleaningOperation.owner_id == owner_id,
         )
     )
+
+    def refresh_prepared_ticket(ticket: CleaningOperation) -> CleaningOperation:
+        nonlocal input_price_per_million, output_price_per_million
+        nonlocal price_model, price_mode, price_currency, price_version
+        nonlocal price_effective_date, price_valid_until
+        nonlocal input_token_ceiling, output_token_ceiling
+        new_acceptance_run_id = acceptance_run_id
+        new_acceptance_run_fingerprint = acceptance_run_fingerprint
+        new_acceptance_run_limit = acceptance_run_limit
+        if ticket.state != "prepared" or ticket.cost_state not in {None, "none", ""}:
+            return ticket
+        if ticket.request_fingerprint != request_fingerprint or ticket.owner_id != owner_id:
+            raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_SCOPE_MISMATCH")
+        if ticket.sent_at is not None or ticket.admission_day is not None:
+            return ticket
+        ticket_has_acceptance = any(
+            value is not None
+            for value in (
+                ticket.acceptance_run_id,
+                ticket.acceptance_run_fingerprint,
+                ticket.acceptance_run_limit,
+            )
+        )
+        if ticket_has_acceptance and not caller_identity:
+            new_acceptance_run_id = ticket.acceptance_run_id
+            new_acceptance_run_fingerprint = ticket.acceptance_run_fingerprint
+            new_acceptance_run_limit = ticket.acceptance_run_limit
+        elif ticket_has_acceptance and (
+            ticket.acceptance_run_id != new_acceptance_run_id
+            or ticket.acceptance_run_fingerprint != new_acceptance_run_fingerprint
+            or Decimal(str(ticket.acceptance_run_limit)) != Decimal(str(new_acceptance_run_limit))
+        ):
+            raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_RUN_MISMATCH")
+        caller_price_pair = (
+            input_price_per_million is not None or output_price_per_million is not None
+        )
+        if (input_price_per_million is None) != (output_price_per_million is None):
+            raise ValueError("价格快照必须同时提供 input/output 单价")
+        if input_price_per_million is None and output_price_per_million is None:
+            input_price_per_million = ticket.input_price_per_million
+            output_price_per_million = ticket.output_price_per_million
+        price_fields_supplied = caller_price_pair or any(
+            value not in (None, "", 0)
+            for value in (
+                price_model,
+                price_mode,
+                price_currency if price_currency != "CNY" else "",
+                price_version,
+                price_effective_date,
+                price_valid_until,
+                input_token_ceiling,
+                output_token_ceiling,
+            )
+        )
+        paid_kind = kind != "bailian_file_upload"
+        effective_currency = price_currency if price_currency is not None else ticket.price_currency
+        if (
+            paid_kind
+            and price_fields_supplied
+            and not all(
+                (
+                    price_model,
+                    price_mode,
+                    effective_currency,
+                    input_price_per_million is not None,
+                    output_price_per_million is not None,
+                    price_version,
+                    price_effective_date,
+                    price_valid_until,
+                    input_token_ceiling > 0,
+                    output_token_ceiling > 0,
+                )
+            )
+        ):
+            raise ValueError("价格快照必须提供完整不可变字段")
+        if paid_kind and not price_fields_supplied:
+            input_price_per_million = ticket.input_price_per_million
+            output_price_per_million = ticket.output_price_per_million
+            price_model = ticket.price_model
+            price_mode = ticket.price_mode
+            price_currency = ticket.price_currency
+            price_version = ticket.price_version
+            price_effective_date = ticket.price_effective_date
+            price_valid_until = ticket.price_valid_until
+            input_token_ceiling = ticket.input_token_ceiling
+            output_token_ceiling = ticket.output_token_ceiling
+        values = {
+            "price_model": price_model or ticket.price_model,
+            "price_mode": price_mode or ticket.price_mode,
+            "price_currency": effective_currency,
+            "input_price_per_million": input_price_per_million,
+            "output_price_per_million": output_price_per_million,
+            "price_version": price_version or ticket.price_version,
+            "price_effective_date": price_effective_date or ticket.price_effective_date,
+            "price_valid_until": price_valid_until or ticket.price_valid_until,
+            "input_token_ceiling": input_token_ceiling or ticket.input_token_ceiling,
+            "output_token_ceiling": output_token_ceiling or ticket.output_token_ceiling,
+            "acceptance_run_id": new_acceptance_run_id
+            if new_acceptance_run_id is not None
+            else ticket.acceptance_run_id,
+            "acceptance_run_fingerprint": new_acceptance_run_fingerprint
+            if new_acceptance_run_fingerprint is not None
+            else ticket.acceptance_run_fingerprint,
+            "acceptance_run_limit": new_acceptance_run_limit
+            if new_acceptance_run_limit is not None
+            else ticket.acceptance_run_limit,
+        }
+
+        def _same(column, value):
+            return column.is_(None) if value is None else column == value
+
+        old_snapshot = {
+            CleaningOperation.price_model: ticket.price_model,
+            CleaningOperation.price_mode: ticket.price_mode,
+            CleaningOperation.price_currency: ticket.price_currency,
+            CleaningOperation.input_price_per_million: ticket.input_price_per_million,
+            CleaningOperation.output_price_per_million: ticket.output_price_per_million,
+            CleaningOperation.price_version: ticket.price_version,
+            CleaningOperation.price_effective_date: ticket.price_effective_date,
+            CleaningOperation.price_valid_until: ticket.price_valid_until,
+            CleaningOperation.input_token_ceiling: ticket.input_token_ceiling,
+            CleaningOperation.output_token_ceiling: ticket.output_token_ceiling,
+            CleaningOperation.acceptance_run_id: ticket.acceptance_run_id,
+            CleaningOperation.acceptance_run_fingerprint: ticket.acceptance_run_fingerprint,
+            CleaningOperation.acceptance_run_limit: ticket.acceptance_run_limit,
+        }
+        result = session.execute(
+            update(CleaningOperation)
+            .where(
+                CleaningOperation.id == ticket.id,
+                CleaningOperation.operation_token == ticket.operation_token,
+                CleaningOperation.state == "prepared",
+                CleaningOperation.cost_state.in_((None, "none", "")),
+                CleaningOperation.sent_at.is_(None),
+                CleaningOperation.admission_day.is_(None),
+                CleaningOperation.request_fingerprint == request_fingerprint,
+                CleaningOperation.owner_type == owner_type,
+                CleaningOperation.owner_id == owner_id,
+                *(_same(column, value) for column, value in old_snapshot.items()),
+            )
+            .values(**values)
+        )
+        session.expire(ticket)
+        if result.rowcount != 1:
+            return session.get(CleaningOperation, ticket.id) or ticket
+        return ticket
+
+    if guard is not None and generation == 0:
+        prepared_ticket = session.scalar(
+            select(CleaningOperation)
+            .where(
+                CleaningOperation.kind == kind,
+                CleaningOperation.owner_type == owner_type,
+                CleaningOperation.owner_id == owner_id,
+                CleaningOperation.request_fingerprint == request_fingerprint,
+                CleaningOperation.ordinal == ordinal,
+                CleaningOperation.generation >= 1,
+                CleaningOperation.state.in_(("prepared", "sending", "unknown", "succeeded")),
+            )
+            .order_by(CleaningOperation.generation.desc())
+        )
+        if prepared_ticket is None:
+            raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_TICKET_REQUIRED")
+        if provider_marker and prepared_ticket.provider_marker != provider_marker:
+            raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_TICKET_SCOPE_MISMATCH")
+        return refresh_prepared_ticket(prepared_ticket)
     if guard is not None and (
         generation < 1
         or guard.resolution not in {"manual_verified_absent", "legacy_resource_closed"}
@@ -144,9 +424,36 @@ def prepare_operation(
         generation=generation,
         ordinal=ordinal,
     )
-    existing = session.scalar(select(CleaningOperation).where(CleaningOperation.operation_key == key))
+    existing = session.scalar(
+        select(CleaningOperation).where(CleaningOperation.operation_key == key)
+    )
     if existing is not None:
-        return existing
+        # A manually verified generation-0 absence row is retained as the
+        # audit source.  Once its exact next-generation ticket exists, the
+        # normal worker must consume that ticket instead of returning the
+        # settled source row and silently skipping the authorized retry.
+        if generation == 0 and existing.state == "settled_absent":
+            ticket = session.scalar(
+                select(CleaningOperation)
+                .where(
+                    CleaningOperation.kind == kind,
+                    CleaningOperation.owner_type == owner_type,
+                    CleaningOperation.owner_id == owner_id,
+                    CleaningOperation.request_fingerprint == request_fingerprint,
+                    CleaningOperation.ordinal == ordinal,
+                    CleaningOperation.generation == int(existing.generation or 0) + 1,
+                    CleaningOperation.state.in_(("prepared", "sending", "unknown", "succeeded")),
+                )
+                .order_by(CleaningOperation.id)
+            )
+            if ticket is None:
+                raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_TICKET_REQUIRED")
+            if provider_marker and ticket.provider_marker != provider_marker:
+                raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_SCOPE_MISMATCH")
+            return refresh_prepared_ticket(ticket)
+        return refresh_prepared_ticket(existing)
+    if guard is not None and generation >= 1:
+        raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_TICKET_REQUIRED")
     unresolved = session.scalar(
         select(CleaningOperation.id).where(
             CleaningOperation.owner_type == owner_type,
@@ -157,6 +464,32 @@ def prepare_operation(
     )
     if unresolved is not None:
         raise ValueError("owner 存在未解决的 sending/unknown 操作，禁止新一代发送")
+    settled_source = session.scalar(
+        select(CleaningOperation.id).where(
+            CleaningOperation.owner_type == owner_type,
+            CleaningOperation.owner_id == owner_id,
+            CleaningOperation.state == "settled_absent",
+        )
+    )
+    if settled_source is not None:
+        prepared_ticket = session.scalar(
+            select(CleaningOperation)
+            .where(
+                CleaningOperation.kind == kind,
+                CleaningOperation.owner_type == owner_type,
+                CleaningOperation.owner_id == owner_id,
+                CleaningOperation.request_fingerprint == request_fingerprint,
+                CleaningOperation.ordinal == ordinal,
+                CleaningOperation.generation >= 1,
+                CleaningOperation.state.in_(("prepared", "sending", "unknown", "succeeded")),
+            )
+            .order_by(CleaningOperation.generation.desc())
+        )
+        if prepared_ticket is None:
+            raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_TICKET_REQUIRED")
+        if provider_marker and prepared_ticket.provider_marker != provider_marker:
+            raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_SCOPE_MISMATCH")
+        return refresh_prepared_ticket(prepared_ticket)
     operation = CleaningOperation(
         operation_key=key,
         operation_token=secrets.token_urlsafe(32),
@@ -171,7 +504,7 @@ def prepare_operation(
         provider_marker=provider_marker,
         price_model=price_model,
         price_mode=price_mode,
-        price_currency=price_currency,
+        price_currency=price_currency or "CNY",
         input_price_per_million=input_price_per_million,
         output_price_per_million=output_price_per_million,
         price_version=price_version,
@@ -236,15 +569,10 @@ def admit_operation(
     *,
     now: datetime | None = None,
     daily_limit: Decimal,
-    acceptance_run_limit: Decimal | None = None,
 ) -> AdmissionResult:
     daily_limit = Decimal(str(daily_limit))
     if not daily_limit.is_finite() or daily_limit < 0:
         raise ValueError("当日预算限制必须为有限非负数")
-    if acceptance_run_limit is not None:
-        acceptance_run_limit = Decimal(str(acceptance_run_limit))
-        if not acceptance_run_limit.is_finite() or acceptance_run_limit < 0:
-            raise ValueError("验收运行预算限制必须为有限非负数")
     if operation.state != "prepared":
         return AdmissionResult(False, operation)
     paid = operation.kind not in {"bailian_file_upload", "dify_document_create"}
@@ -262,21 +590,28 @@ def admit_operation(
             raise ValueError("价格快照不完整")
         input_rate = Decimal(str(operation.input_price_per_million))
         output_rate = Decimal(str(operation.output_price_per_million))
-        if not input_rate.is_finite() or not output_rate.is_finite() or input_rate <= 0 or output_rate <= 0:
+        if (
+            not input_rate.is_finite()
+            or not output_rate.is_finite()
+            or input_rate <= 0
+            or output_rate <= 0
+        ):
             raise ValueError("价格必须为有限正数")
-    if (operation.acceptance_run_id is None) != (
-        operation.acceptance_run_fingerprint is None
-    ) or (operation.acceptance_run_id is not None and operation.acceptance_run_limit is None):
+    if (operation.acceptance_run_id is None) != (operation.acceptance_run_fingerprint is None) or (
+        operation.acceptance_run_id is not None and operation.acceptance_run_limit is None
+    ):
         raise ValueError("验收运行身份或预算限制不完整")
     if operation.acceptance_run_id and (
         not operation.acceptance_run_fingerprint
         or operation.acceptance_run_limit is None
-        or acceptance_run_limit is None
-        or Decimal(str(acceptance_run_limit)) != Decimal(str(operation.acceptance_run_limit))
+        or Decimal(str(operation.acceptance_run_limit)) < 0
     ):
         raise ValueError("验收运行身份或服务端预算限制缺失")
     day = _admission_day(now)
-    if paid and not operation.price_effective_date <= day.isoformat() <= operation.price_valid_until:
+    if (
+        paid
+        and not operation.price_effective_date <= day.isoformat() <= operation.price_valid_until
+    ):
         raise ValueError("价格快照不在有效期")
     _advisory_lock(session, f"daily:{day.isoformat()}")
     cost = conservative_cost(
@@ -315,9 +650,7 @@ def admit_operation(
                 CleaningOperation.cost_state,
                 CleaningOperation.reserved_cost_high,
                 CleaningOperation.actual_cost,
-            ).where(
-                CleaningOperation.acceptance_run_id == operation.acceptance_run_id
-            )
+            ).where(CleaningOperation.acceptance_run_id == operation.acceptance_run_id)
         )
         run_total = Decimal(0)
         for fingerprint, run_limit, state, reserved_cost, actual_cost in run_rows:
@@ -330,7 +663,7 @@ def admit_operation(
                 if amount is None:
                     raise ValueError("run settled operation 缺少 actual cost")
                 run_total += Decimal(str(amount))
-        if run_total + cost > acceptance_run_limit:
+        if run_total + cost > Decimal(str(operation.acceptance_run_limit)):
             raise ValueError("验收运行预算不足")
     claimed = session.execute(
         update(CleaningOperation)
@@ -433,8 +766,9 @@ def send_admitted_operation(
     operation: CleaningOperation,
     *,
     daily_limit: Decimal,
-    acceptance_run_limit: Decimal | None = None,
     sender: Callable[[], T],
+    on_success: Callable[[T], None] | None = None,
+    on_error: Callable[[Exception], None] | None = None,
 ) -> T | None:
     """Commit admission before one external send and retain unknown on loss."""
 
@@ -442,17 +776,22 @@ def send_admitted_operation(
         session,
         operation,
         daily_limit=daily_limit,
-        acceptance_run_limit=acceptance_run_limit,
     )
     if not admission.acquired:
         return None
     session.commit()
     try:
-        return sender()
-    except Exception:
-        session.rollback()
-        mark_response_lost(session, operation, error_code="TRANSPORT_UNKNOWN")
-        session.commit()
+        value = sender()
+        if on_success is not None:
+            on_success(value)
+        return value
+    except Exception as exc:
+        if on_error is not None:
+            on_error(exc)
+        else:
+            session.rollback()
+            mark_response_lost(session, operation, error_code="TRANSPORT_UNKNOWN")
+            session.commit()
         raise
 
 
@@ -468,6 +807,8 @@ __all__ = [
     "prompt_input_upper_bound",
     "operation_marker_name",
     "dify_marker_matches",
+    "adopt_dify_operation",
+    "mark_business_applied",
     "prepare_operation",
     "send_admitted_operation",
 ]

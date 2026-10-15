@@ -196,7 +196,9 @@ class Settings(BaseSettings):
         if (self.cleanup_hour, self.cleanup_minute) != (2, 0):
             raise ValueError("课程目录夜间刷新必须为 Asia/Shanghai 02:00")
         loopback_hosts = {"127.0.0.1", "::1", "localhost"}
-        non_loopback = self.bind_host not in loopback_hosts or self.ai_bind_address not in loopback_hosts
+        non_loopback = (
+            self.bind_host not in loopback_hosts or self.ai_bind_address not in loopback_hosts
+        )
         if non_loopback and (
             self.internal_api_token.startswith("development-")
             or self.admin_api_token.startswith("development-")
@@ -217,6 +219,7 @@ class Settings(BaseSettings):
             "ADMIN_API_TOKEN": self.admin_api_token,
             "USER_HMAC_SECRET": self.user_hmac_secret,
         }
+
         def is_placeholder(value: str) -> bool:
             normalized = value.strip().lower()
             return (
@@ -246,7 +249,10 @@ class Settings(BaseSettings):
             "bailian_api_key",
         ):
             value = getattr(self, field_name)
-            if not value or any(marker in value.strip().lower() for marker in ("replace-with", "change-me", "default")):
+            if not value or any(
+                marker in value.strip().lower()
+                for marker in ("replace-with", "change-me", "default")
+            ):
                 missing.append(field_name.upper())
         if missing:
             raise ValueError(f"生产环境缺少配置：{', '.join(missing)}")

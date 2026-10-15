@@ -111,7 +111,5 @@ def test_disabled_scope_predicate_is_shared_by_strategy_or_knowledge_base():
     from ai_management.cleaning import is_disabled_course_scope
 
     assert is_disabled_course_scope(strategy_code="other", knowledge_base_code="course")
-    assert is_disabled_course_scope(
-        strategy_code="learning_route", knowledge_base_code="general"
-    )
+    assert is_disabled_course_scope(strategy_code="learning_route", knowledge_base_code="general")
     assert not is_disabled_course_scope(strategy_code="other", knowledge_base_code="general")

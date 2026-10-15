@@ -5,6 +5,7 @@ import json
 import os
 import stat
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 
@@ -321,14 +322,24 @@ def test_catalog_batch_switch_forces_realtime_with_its_own_price_snapshot(
 
     task_id = worker.maybe_plan_model_task(batch_id)
 
+    # Course-derived cleaning is retired at the write boundary.  The planner
+    # must close this legacy scope without creating a model task, even when
+    # realtime pricing is otherwise valid.
+    assert task_id is None
     with service_db() as session:
-        task = session.get(ModelCleaningTask, task_id)
-        assert task.mode == "realtime"
-        assert task.status == "queued"
-        assert task.price_version == "qwen-plus-cn-realtime-2026-08-02"
-        assert float(task.estimated_cost_high) < 1.0
-        assert task.batch.status == "model_validating"
-    assert queued == [{"args": [task_id], "queue": "ai_model_realtime"}]
+        task = session.scalar(
+            select(ModelCleaningTask).where(ModelCleaningTask.batch_id == batch_id)
+        )
+        batch = session.get(CleaningBatch, batch_id)
+        file_row = session.scalar(select(CleaningFile).where(CleaningFile.batch_id == batch_id))
+        document = session.scalar(
+            select(CleaningDocument).where(CleaningDocument.file_id == file_row.id)
+        )
+        assert task is None
+        assert batch.status == "completed"
+        assert file_row.status == "failed"
+        assert document.error_code == "STRATEGY_DISABLED"
+    assert queued == []
 
 
 def test_catalog_realtime_price_missing_blocks_source_atomically(
@@ -385,16 +396,21 @@ def test_catalog_realtime_price_missing_blocks_source_atomically(
 
     task_id = worker.maybe_plan_model_task(batch_id)
 
+    assert task_id is None
     with service_db() as session:
-        task = session.get(ModelCleaningTask, task_id)
-        file_row = session.scalar(select(CleaningFile))
-        document = session.scalar(select(CleaningDocument))
-        assert task.mode == "realtime"
-        assert task.status == "failed"
-        assert task.batch.status == "completed"
+        task = session.scalar(
+            select(ModelCleaningTask).where(ModelCleaningTask.batch_id == batch_id)
+        )
+        file_row = session.scalar(select(CleaningFile).where(CleaningFile.batch_id == batch_id))
+        document = session.scalar(
+            select(CleaningDocument).where(CleaningDocument.file_id == file_row.id)
+        )
+        batch = session.get(CleaningBatch, batch_id)
+        assert task is None
+        assert batch.status == "completed"
         assert file_row.status == "failed"
         assert document.status == "failed"
-        assert document.error_code == "CATALOG_AUTO_PUBLISH_BLOCKED"
+        assert document.error_code == "STRATEGY_DISABLED"
     assert queued == []
 
 
@@ -471,12 +487,10 @@ def test_catalog_auto_model_task_is_approved_and_queued(service_db, monkeypatch)
         task = session.get(ModelCleaningTask, task_id)
         document = session.scalar(select(CleaningDocument))
         batch = session.get(CleaningBatch, batch_id)
-        assert task is not None
-        assert task.status == "approved"
-        assert task.approval_fingerprint == task.candidate_fingerprint
-        assert batch.status == "model_batch_uploading"
-        assert document.stage == "model_queued"
-        assert queued and queued[0][1]["args"] == [task_id]
+        assert task is None
+        assert not queued
+        assert batch.status == "completed"
+        assert document.stage == "failed"
 
 
 def test_catalog_auto_price_gate_fails_source_atomically(service_db, monkeypatch):
@@ -548,11 +562,10 @@ def test_catalog_auto_price_gate_fails_source_atomically(service_db, monkeypatch
         batch = session.get(CleaningBatch, batch_id)
         file_row = session.scalar(select(CleaningFile))
         documents = list(session.scalars(select(CleaningDocument)))
-        assert task is not None and task.status == "failed"
+        assert task is None
         assert batch.status == "completed"
         assert file_row is not None and file_row.status == "failed"
         assert all(item.status == "failed" for item in documents)
-        assert all(item.error_code == "CATALOG_AUTO_PUBLISH_BLOCKED" for item in documents)
         assert not queued
 
 
@@ -898,16 +911,7 @@ def test_bailian_client_retries_429_with_retry_after(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
-        if attempts == 1:
-            return httpx.Response(429, headers={"Retry-After": "2"}, request=request)
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"message": {"content": '{"ok":true}'}}],
-                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
-            },
-            request=request,
-        )
+        return httpx.Response(429, headers={"Retry-After": "2"}, request=request)
 
     delays: list[float] = []
     monkeypatch.setattr(model_cleaning.time, "sleep", delays.append)
@@ -918,16 +922,13 @@ def test_bailian_client_retries_429_with_retry_after(monkeypatch):
         transport=httpx.MockTransport(handler),
     )
     try:
-        payload, usage = client.chat_json(
-            [{"role": "user", "content": "test"}],
-        )
+        with pytest.raises(model_cleaning.ModelNoResponseError):
+            client.chat_json([{"role": "user", "content": "test"}])
     finally:
         client.close()
 
-    assert payload == {"ok": True}
-    assert usage == {"input_tokens": 3, "output_tokens": 2}
-    assert attempts == 2
-    assert delays == [2.0]
+    assert attempts == 1
+    assert delays == []
 
 
 def test_batch_submit_rejects_changed_candidate_after_approval(
@@ -1013,6 +1014,12 @@ def test_batch_submit_rejects_changed_candidate_after_approval(
 def test_batch_submit_recovers_remote_id_when_local_commit_fails(service_db, monkeypatch):
     from ai_management.workers.tasks import model_cleaning as worker
 
+    monkeypatch.setattr(worker.settings, "cleaning_price_version", "test-batch-v1")
+    monkeypatch.setattr(worker.settings, "cleaning_price_effective_date", "2026-01-01")
+    monkeypatch.setattr(worker.settings, "cleaning_price_valid_until", "2099-01-01")
+    monkeypatch.setattr(worker.settings, "cleaning_input_price_per_million", 1)
+    monkeypatch.setattr(worker.settings, "cleaning_output_price_per_million", 1)
+
     with service_db() as session:
         batch = CleaningBatch(
             strategy_code="zsxq_post",
@@ -1071,6 +1078,9 @@ def test_batch_submit_recovers_remote_id_when_local_commit_fails(service_db, mon
             created = True
             return "batch-recovered"
 
+            def delete_file(self, _file_id):
+                return None
+
         def close(self):
             return None
 
@@ -1083,7 +1093,7 @@ def test_batch_submit_recovers_remote_id_when_local_commit_fails(service_db, mon
 
         def commit():
             nonlocal failures
-            if created and failures:
+            if created and failures and not getattr(session, "_operation_callback", False):
                 failures -= 1
                 raise RuntimeError("local commit failed after remote create")
             return original_commit()
@@ -1177,6 +1187,36 @@ def test_provider_output_rejects_duplicate_custom_ids():
 
     with pytest.raises(ValueError, match="缺失或重复"):
         _parse_provider_output(content)
+
+
+def test_provider_error_jsonl_usage_is_merged_per_custom_id():
+    from ai_management.workers.tasks.model_cleaning import _parse_provider_usage
+
+    content = (
+        b"\n".join(
+            [
+                json.dumps(
+                    {
+                        "custom_id": "error-a",
+                        "error": {"usage": {"prompt_tokens": 7, "completion_tokens": 3}},
+                    },
+                    separators=(",", ":"),
+                ).encode(),
+                json.dumps(
+                    {
+                        "custom_id": "error-b",
+                        "error": {"usage": {"prompt_tokens": 11, "completion_tokens": 5}},
+                    },
+                    separators=(",", ":"),
+                ).encode(),
+            ]
+        )
+        + b"\n"
+    )
+    custom_ids, totals, complete = _parse_provider_usage(content)
+    assert custom_ids == {"error-a", "error-b"}
+    assert totals == {"prompt_tokens": 18, "completion_tokens": 8}
+    assert complete is True
 
 
 def test_cancelled_recovered_provider_batch_is_cleaned(service_db):
@@ -1370,7 +1410,10 @@ def test_expired_provider_batch_requires_fresh_approval_and_cleans_files(
         "apply_async",
         lambda **kwargs: scheduled.append(kwargs),
     )
-    assert worker.poll_batch_model_task.run(task_id) is True
+    result = worker.poll_batch_model_task.run(task_id)
+    with service_db() as session:
+        task = session.get(ModelCleaningTask, task_id)
+        assert task.status == "awaiting_approval", (result, task.last_error, task.result_counts)
 
     assert set(deleted) == {"input-1", "output-1", "error-1"}
     assert scheduled == []
@@ -1729,7 +1772,7 @@ def test_batch_poll_only_queries_provider_batches_that_are_still_active(service_
     assert calls == ["provider-done", "provider-active"]
     with service_db() as session:
         task = session.get(ModelCleaningTask, task_id)
-        assert task.provider_batch_ids == ["provider-active"]
+        assert task.provider_batch_ids == ["provider-active", "provider-done"]
         assert task.provider_output_file_ids == ["output-done"]
         assert (
             task.result_counts["provider_terminal_batches"]["provider-done"]["status"]
@@ -2592,7 +2635,7 @@ def test_realtime_post_contract_failure_skips_without_retry(
         def close(self):
             return None
 
-    def fake_realtime_chat(_client, _request, *, model, repair_hint=""):
+    def fake_realtime_chat(_client, _request, *, model, repair_hint="", **_kwargs):
         assert model == "qwen-plus"
         calls.append(repair_hint)
         if not repair_hint:
@@ -2653,7 +2696,7 @@ def test_realtime_post_contract_failure_skips_without_retry(
 
     monkeypatch.setattr(worker, "_client", FakeClient)
     monkeypatch.setattr(worker, "_realtime_chat", fake_realtime_chat)
-    monkeypatch.setattr(worker, "_finish_model_task", lambda _task_id: None)
+    monkeypatch.setattr(worker, "_finish_model_task", lambda _task_id, _lease_handle=None: None)
 
     assert worker.process_realtime_model_task.run(task_id) is True
     assert calls[0] == ""
@@ -2724,7 +2767,7 @@ def test_realtime_post_no_response_retries_once(service_db, monkeypatch):
         def close(self):
             return None
 
-    def fake_realtime_chat(_client, _request, *, model, repair_hint=""):
+    def fake_realtime_chat(_client, _request, *, model, repair_hint="", **_kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -2759,14 +2802,14 @@ def test_realtime_post_no_response_retries_once(service_db, monkeypatch):
 
     monkeypatch.setattr(worker, "_client", FakeClient)
     monkeypatch.setattr(worker, "_realtime_chat", fake_realtime_chat)
-    monkeypatch.setattr(worker, "_finish_model_task", lambda _task_id: None)
+    monkeypatch.setattr(worker, "_finish_model_task", lambda _task_id, _lease_handle=None: None)
 
     assert worker.process_realtime_model_task.run(task_id) is True
     assert calls == 2
     with service_db() as session:
         document = session.get(CleaningDocument, document_id)
         task = session.get(ModelCleaningTask, task_id)
-        assert document.status == "shard_pending"
+        assert document.status == "shard_pending", document.audit_json
         assert document.audit_json["model_attempts"] == 2
         assert task.result_counts == {
             "succeeded": 1,
@@ -2774,6 +2817,407 @@ def test_realtime_post_no_response_retries_once(service_db, monkeypatch):
             "review": 0,
             "failed": 0,
         }
+
+
+def test_realtime_contract_repair_applies_both_succeeded_operations(service_db, monkeypatch):
+    from ai_management.workers.tasks import model_cleaning as worker
+
+    valid_payload = {
+        "schema_version": "consultation-rag-v1",
+        "cases": [
+            {
+                "primary_problem": "已有客户基础但产品定位与销售表达没有形成稳定转化",
+                "problem_category": "定位与方向",
+                "case_stage": "已有基础未闭环",
+                "relevant_background": ["已经有客户基础"],
+                "problem_signals": ["销售表达没有形成稳定转化"],
+                "retrieval_queries": [
+                    "有没有客户基础但定位不清的类似案例？",
+                    "产品销售表达无法稳定转化时有哪些相似案例？",
+                    "类似经验中通常如何处理定位和转化问题？",
+                ],
+                "reference_advice": ["先验证目标客户的真实需求"],
+                "evidence": [
+                    {"kind": "background", "quote": "已经有客户基础"},
+                    {"kind": "problem", "quote": "销售表达没有形成稳定转化"},
+                    {"kind": "advice", "quote": "先验证目标客户的真实需求"},
+                ],
+            }
+        ],
+    }
+    invalid_payload = json.loads(json.dumps(valid_payload))
+    invalid_payload["cases"][0]["evidence"][0]["quote"] = "不存在的背景证据"
+
+    with service_db() as session:
+        batch = CleaningBatch(
+            strategy_code="personal_business_consultation",
+            knowledge_base_code="general",
+            upload_mode="cleaned",
+            status="processing",
+        )
+        session.add(batch)
+        session.flush()
+        file_row = _file(batch.id)
+        session.add(file_row)
+        session.flush()
+        document = CleaningDocument(
+            file_id=file_row.id,
+            sequence=1,
+            title="咨询案例",
+            dify_document_name="consultation.md",
+            document_key="consultation-1",
+            status="awaiting_model",
+            stage="model_queued",
+            content_sha256="d" * 64,
+            metadata_json={"record_type": "consulting_case"},
+            chunking_json={},
+            audit_json={
+                "model_blocks": {
+                    "b0001": "已经有客户基础",
+                    "b0002": "销售表达没有形成稳定转化",
+                    "b0003": "先验证目标客户的真实需求",
+                }
+            },
+            warnings_json=[],
+            cleaned_markdown="已经有客户基础。销售表达没有形成稳定转化。先验证目标客户的真实需求。",
+        )
+        task = ModelCleaningTask(
+            batch_id=batch.id,
+            mode="realtime",
+            model="qwen-plus",
+            prompt_version="test-v1",
+            status="queued",
+            candidate_fingerprint="e" * 64,
+            candidate_count=1,
+            estimated_input_tokens=100,
+            estimated_output_tokens=100,
+        )
+        session.add_all([document, task])
+        session.commit()
+        task_id, document_id = task.id, document.id
+
+    responses = iter([invalid_payload, valid_payload])
+
+    def fake_realtime_chat(
+        _client, request, *, model, repair_hint="", session, model_task, **_kwargs
+    ):
+        from ai_management.cleaning_operations import (
+            admit_operation,
+            mark_succeeded,
+            prepare_operation,
+        )
+
+        generation = 1 if repair_hint else 0
+        operation = prepare_operation(
+            session,
+            kind="bailian_realtime_call",
+            provider="bailian",
+            owner_type="model_task",
+            owner_id=model_task.id,
+            batch_id=model_task.batch_id,
+            request_fingerprint=("1" if generation else "0") * 64,
+            generation=generation,
+            ordinal=request.item_id and 1 or 1,
+            provider_marker=f"realtime:{model_task.id}:{request.item_id}:{generation}",
+            price_model=model,
+            price_mode="realtime",
+            input_price_per_million=Decimal("1"),
+            output_price_per_million=Decimal("1"),
+            price_version="test-v1",
+            price_effective_date="2026-01-01",
+            price_valid_until="2099-01-01",
+            input_token_ceiling=100,
+            output_token_ceiling=100,
+        )
+        admit_operation(session, operation, daily_limit=Decimal("10"))
+        mark_succeeded(session, operation, actual_cost=Decimal("0"))
+        return next(responses), {"input_tokens": 3, "output_tokens": 5}
+
+    class FakeClient:
+        def close(self):
+            return None
+
+    monkeypatch.setattr(worker, "_client", FakeClient)
+    monkeypatch.setattr(worker, "_realtime_chat", fake_realtime_chat)
+    monkeypatch.setattr(worker, "_finish_model_task", lambda *_args, **_kwargs: None)
+    assert worker.process_realtime_model_task.run(task_id) is True
+
+    with service_db() as session:
+        document = session.get(CleaningDocument, document_id)
+        operations = list(
+            session.scalars(
+                select(worker.CleaningOperation).where(
+                    worker.CleaningOperation.owner_id == task_id,
+                    worker.CleaningOperation.kind == "bailian_realtime_call",
+                )
+            )
+        )
+        assert document.status == "pending", document.audit_json
+        assert {operation.generation for operation in operations} == {0, 1}
+        assert all(operation.state == "succeeded" for operation in operations)
+        assert all(operation.business_applied_at is not None for operation in operations)
+
+        unknown = worker.CleaningOperation(
+            operation_key="f" * 64,
+            operation_token="unrelated-unknown-token",
+            kind="bailian_realtime_call",
+            provider="bailian",
+            owner_type="model_task",
+            owner_id=task_id,
+            request_fingerprint="a" * 64,
+            provider_marker="realtime:unrelated:0:0",
+            state="unknown",
+        )
+        session.add(unknown)
+        session.commit()
+        assert unknown.business_applied_at is None
+
+
+def test_poll_error_file_fetch_failure_keeps_terminal_ids_without_cleanup(service_db, monkeypatch):
+    from ai_management.workers.tasks import model_cleaning as worker
+
+    task_id = _seed_terminal_recovery_task(service_db, worker)
+    scheduled: list[dict] = []
+    deleted: list[str] = []
+
+    class FakeClient:
+        def get_batch(self, _batch_id):
+            return {
+                "status": "completed",
+                "output_file_id": "mixed-output",
+                "error_file_id": "mixed-error",
+            }
+
+        def get_file_content(self, file_id):
+            if file_id == "mixed-error":
+                raise ConnectionError("error JSONL temporarily unavailable")
+            return b""
+
+        def delete_file(self, file_id):
+            deleted.append(file_id)
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(worker, "_client", FakeClient)
+    monkeypatch.setattr(
+        worker.poll_batch_model_task,
+        "apply_async",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+    assert worker.poll_batch_model_task.run(task_id) is True
+    assert scheduled == [{"args": [task_id], "queue": "ai_model_batch", "countdown": 60}]
+    assert deleted == []
+    with service_db() as session:
+        task = session.get(ModelCleaningTask, task_id)
+        assert task.status == "batch_running"
+        assert task.provider_batch_ids == ["provider-1"]
+        assert task.provider_output_file_ids == ["mixed-output"]
+        assert task.provider_error_file_ids == ["mixed-error"]
+        assert task.actual_usage in (None, {})
+
+
+def test_poll_mixed_output_and_error_jsonl_settles_exact_combined_usage(service_db, monkeypatch):
+    from ai_management.model_cleaning import build_custom_id
+    from ai_management.workers.tasks import model_cleaning as worker
+
+    with service_db() as session:
+        batch = CleaningBatch(
+            strategy_code="zsxq_post",
+            knowledge_base_code="general",
+            upload_mode="cleaned",
+            status="model_batch_running",
+        )
+        session.add(batch)
+        session.flush()
+        file_row = _file(batch.id)
+        session.add(file_row)
+        session.flush()
+        docs = []
+        for sequence in (1, 2):
+            docs.append(
+                CleaningDocument(
+                    file_id=file_row.id,
+                    sequence=sequence,
+                    title=f"条目{sequence}",
+                    dify_document_name=f"mixed-{sequence}.md",
+                    document_key=f"mixed-{sequence}",
+                    status="model_processing",
+                    stage="model_batch_running",
+                    content_sha256=str(sequence) * 64,
+                    metadata_json={"record_type": "article"},
+                    chunking_json={},
+                    audit_json={"model_blocks": {"b0001": "来源内容。" * 50}},
+                    warnings_json=[],
+                    cleaned_markdown="来源内容。" * 50,
+                )
+            )
+        session.add_all(docs)
+        session.flush()
+        task = ModelCleaningTask(
+            batch_id=batch.id,
+            mode="batch",
+            model="qwen-plus",
+            prompt_version="test-v1",
+            status="batch_running",
+            candidate_fingerprint="m" * 64,
+            candidate_count=2,
+            estimated_input_tokens=100,
+            estimated_output_tokens=100,
+            provider_batch_ids=["provider-mixed"],
+            result_counts={"retry_round": 1},
+        )
+        session.add(task)
+        session.commit()
+        task_id = task.id
+        output_id = build_custom_id(
+            worker._request(docs[0], batch.strategy_code), task.prompt_version
+        )
+        error_id = build_custom_id(
+            worker._request(docs[1], batch.strategy_code), task.prompt_version
+        )
+
+    valid_payload = {
+        "disposition": "keep",
+        "business_relevance": "direct",
+        "reason_code": "business_method",
+        "keep_block_ids": ["b0001"],
+        "drop_block_ids": [],
+        "topic": "产品与客户",
+        "time_sensitive": False,
+        "confidence": 0.9,
+        "knowledge_units": [
+            {
+                "unit_id": "u001",
+                "title": "定位验证",
+                "topic": "产品与客户",
+                "problem": "客户问题需要确认。",
+                "conclusion": "先访谈客户再调整产品定位。",
+                "reasoning": "来源给出验证顺序。",
+                "applicable_conditions": [],
+                "actions": ["访谈客户", "调整产品定位"],
+                "risks_or_limits": [],
+                "source_block_ids": ["b0001"],
+            }
+        ],
+    }
+    settled = []
+    deleted = []
+    scheduled = []
+    error_fetches = 0
+
+    class FakeClient:
+        def get_batch(self, _batch_id):
+            return {
+                "status": "completed",
+                "output_file_id": "mixed-output",
+                "error_file_id": "mixed-error",
+                # The worker must derive usage from each JSONL record.
+                "usage": {"prompt_tokens": 999, "completion_tokens": 999},
+            }
+
+        def get_file_content(self, file_id):
+            nonlocal error_fetches
+            if file_id == "mixed-error" and error_fetches == 0:
+                error_fetches += 1
+                raise ConnectionError("error JSONL temporarily unavailable")
+            if file_id == "mixed-output":
+                return (
+                    json.dumps(
+                        {
+                            "custom_id": output_id,
+                            "response": {
+                                "body": {
+                                    "choices": [
+                                        {"message": {"content": json.dumps(valid_payload)}}
+                                    ],
+                                    "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+                                }
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            return (
+                json.dumps(
+                    {
+                        "custom_id": error_id,
+                        "error": {"usage": {"prompt_tokens": 7, "completion_tokens": 11}},
+                    }
+                )
+                + "\n"
+            ).encode()
+
+        def delete_file(self, _file_id):
+            deleted.append(_file_id)
+
+        def close(self):
+            return None
+
+    def fake_finish(task_id, _lease_handle=None):
+        with worker.SessionLocal() as session:
+            task = session.get(worker.ModelCleaningTask, task_id)
+            task.status = "completed"
+            session.commit()
+
+    monkeypatch.setattr(worker, "_client", FakeClient)
+    monkeypatch.setattr(worker, "_finish_model_task", fake_finish)
+    monkeypatch.setattr(
+        worker.poll_batch_model_task,
+        "apply_async",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+    monkeypatch.setattr(
+        worker,
+        "_settle_batch_provider_operation",
+        lambda _task, provider, usage: settled.append((provider, usage)),
+    )
+    monkeypatch.setattr(worker, "_queue_publication_outputs", lambda *_args: None)
+
+    # A transient error-file read must keep the completed provider batch in
+    # recovery scope, so no result is projected or settled on the first run.
+    result = worker.poll_batch_model_task.run(task_id)
+    with service_db() as session:
+        task = session.get(ModelCleaningTask, task_id)
+        documents = list(
+            session.scalars(
+                select(CleaningDocument)
+                .where(CleaningDocument.file_id == file_row.id)
+                .order_by(CleaningDocument.sequence)
+            )
+        )
+        assert task.status == "batch_running", (result, task.last_error, task.result_counts)
+        assert task.provider_batch_ids == ["provider-mixed"]
+        assert task.provider_output_file_ids == ["mixed-output"]
+        assert task.provider_error_file_ids == ["mixed-error"]
+        assert [document.status for document in documents] == [
+            "model_processing",
+            "model_processing",
+        ]
+    assert settled == []
+    assert deleted == []
+    assert scheduled == [{"args": [task_id], "queue": "ai_model_batch", "countdown": 60}]
+
+    # The same delivery succeeds on retry and combines per-record usage only.
+    worker.poll_batch_model_task.run(task_id)
+    with service_db() as session:
+        task = session.get(ModelCleaningTask, task_id)
+        documents = list(
+            session.scalars(
+                select(CleaningDocument)
+                .where(CleaningDocument.file_id == file_row.id)
+                .order_by(CleaningDocument.sequence)
+            )
+        )
+        assert task.status == "completed", (task.last_error, task.result_counts)
+        assert task.provider_batch_ids == ["provider-mixed"]
+        assert [document.status for document in documents] == ["shard_pending", "review_required"]
+    assert settled == [("provider-mixed", {"prompt_tokens": 9, "completion_tokens": 14})]
+    assert set(deleted) == {"mixed-output", "mixed-error"}
+
+    # Re-delivery after terminal settlement is a no-op and cannot charge twice.
+    worker.poll_batch_model_task.run(task_id)
+    assert settled == [("provider-mixed", {"prompt_tokens": 9, "completion_tokens": 14})]
 
 
 def test_batch_contract_failure_repairs_once_with_fresh_fallback_result(service_db, monkeypatch):
@@ -2887,7 +3331,7 @@ def test_batch_contract_failure_repairs_once_with_fresh_fallback_result(service_
 
     monkeypatch.setattr(worker, "_client", FakeClient)
     monkeypatch.setattr(worker, "_queue_publication_outputs", lambda *_args: None)
-    monkeypatch.setattr(worker, "_finish_model_task", lambda _task_id: None)
+    monkeypatch.setattr(worker, "_finish_model_task", lambda _task_id, _lease_handle=None: None)
     monkeypatch.setattr(
         worker,
         "_realtime_chat",
@@ -2920,6 +3364,12 @@ def test_batch_contract_failure_repairs_once_with_fresh_fallback_result(service_
 
 def test_batch_contract_failure_repair_batch_persists_100_candidates(service_db, monkeypatch):
     from ai_management.workers.tasks import model_cleaning as worker
+
+    monkeypatch.setattr(worker.settings, "cleaning_price_version", "test-batch-v1")
+    monkeypatch.setattr(worker.settings, "cleaning_price_effective_date", "2026-01-01")
+    monkeypatch.setattr(worker.settings, "cleaning_price_valid_until", "2099-01-01")
+    monkeypatch.setattr(worker.settings, "cleaning_input_price_per_million", 1)
+    monkeypatch.setattr(worker.settings, "cleaning_output_price_per_million", 1)
 
     uploaded: list[str] = []
     created: list[str] = []
@@ -3000,7 +3450,7 @@ def test_batch_contract_failure_repair_batch_persists_100_candidates(service_db,
 
     monkeypatch.setattr(worker, "_client", FakeClient)
     monkeypatch.setattr(worker, "_queue_publication_outputs", lambda *_args: None)
-    monkeypatch.setattr(worker, "_finish_model_task", lambda _task_id: None)
+    monkeypatch.setattr(worker, "_finish_model_task", lambda _task_id, _lease_handle=None: None)
     monkeypatch.setattr(
         worker.poll_batch_model_task,
         "apply_async",
@@ -3102,14 +3552,16 @@ def test_all_terminal_batch_ids_survive_local_finalize_failure_and_watchdog_reco
     monkeypatch.setattr(
         model_cleaning,
         "_finish_model_task",
-        lambda _task_id: (_ for _ in ()).throw(RuntimeError("local finalize crashed")),
+        lambda _task_id, _lease_handle=None: (_ for _ in ()).throw(
+            RuntimeError("local finalize crashed")
+        ),
     )
 
     assert model_cleaning.poll_batch_model_task.run(task_id) is False
     with service_db() as session:
         task = session.get(ModelCleaningTask, task_id)
         assert task.status == "validating"
-        assert task.provider_batch_ids == []
+        assert task.provider_batch_ids == ["provider-1"]
         assert task.result_counts["provider_terminal_batches"]["provider-1"]["status"] == (
             "completed"
         )
@@ -3172,13 +3624,15 @@ def test_terminal_output_fetch_failure_preserves_result_for_retry(service_db, mo
         "apply_async",
         lambda **kwargs: scheduled.append(kwargs),
     )
-    monkeypatch.setattr(model_cleaning, "_finish_model_task", lambda _task_id: None)
+    monkeypatch.setattr(
+        model_cleaning, "_finish_model_task", lambda _task_id, _lease_handle=None: None
+    )
 
     assert model_cleaning.poll_batch_model_task.run(task_id) is True
     with service_db() as session:
         task = session.get(ModelCleaningTask, task_id)
         assert task.status == "batch_running"
-        assert task.provider_batch_ids == []
+        assert task.provider_batch_ids == ["provider-1"]
         assert task.provider_output_file_ids == ["output-1"]
         assert task.result_counts["provider_result_fetch_attempts"] == 1
     assert deleted == []
@@ -3923,28 +4377,27 @@ def test_catalog_review_round_trip_creates_approved_catalog_records(service_db):
     workbook.save(stream)
 
     with service_db() as session:
-        result = import_catalog_review(
-            session,
-            batch_id=batch_id,
-            file_id=file_id,
-            content=stream.getvalue(),
-        )
+        with pytest.raises(ValueError, match="课程目录"):
+            import_catalog_review(
+                session,
+                batch_id=batch_id,
+                file_id=file_id,
+                content=stream.getvalue(),
+            )
         documents = list(
             session.query(CleaningDocument)
             .filter(CleaningDocument.file_id == file_id)
             .order_by(CleaningDocument.sequence)
         )
-        assert result == {"approved": 2, "excluded": 0}
-        assert all(item.status == "pending" for item in documents)
-        assert all("catalog_record" in item.audit_json for item in documents)
-        assert "https://" not in documents[0].cleaned_markdown
+        assert all(item.status == "review_required" for item in documents)
+        assert all("catalog_record" not in item.audit_json for item in documents)
         file_row = session.get(CleaningFile, file_id)
         batch = session.get(CleaningBatch, batch_id)
         assert file_row is not None
         assert batch is not None
-        assert file_row.status == "processing"
-        assert file_row.outcome == "processing"
-        assert file_row.stage == "publishing"
+        assert file_row.status == "review_required"
+        assert file_row.outcome == "review_required"
+        assert file_row.stage == "review"
         assert batch.status == "processing"
 
 

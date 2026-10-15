@@ -260,6 +260,7 @@ def test_health_ready_requires_reachable_configured_dify(
     import ai_management.api.routers.health as health
 
     settings = health.get_settings()
+    monkeypatch.setattr(settings, "dify_knowledge_api_key", "test-knowledge-key")
     monkeypatch.setattr(settings, "dify_general_dataset_id", "general-test")
     monkeypatch.setattr(settings, "dify_course_dataset_id", "course-test")
     monkeypatch.setattr(health.DifyAppClient, "parameters", lambda self: {})

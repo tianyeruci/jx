@@ -2081,7 +2081,9 @@ def test_disabled_course_worker_does_not_invoke_course_strategy(service_db, monk
         file_id = row.id
         batch_id = batch.id
 
-    assert process_cleaning_file.run(file_id) is True
+    # The disabled-scope terminalizer performs the write and deliberately
+    # returns False so Celery does not treat a skipped execution as success.
+    assert process_cleaning_file.run(file_id) is False
 
     with service_db() as session:
         row = session.get(CleaningFile, file_id)

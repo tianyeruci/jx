@@ -349,7 +349,9 @@ class CleaningFile(Base, TimestampMixin):
 
 class CleaningDocument(Base, TimestampMixin):
     __tablename__ = "cleaning_document"
-    __table_args__ = (UniqueConstraint("file_id", "sequence", name="uq_cleaning_document_file_sequence"),)
+    __table_args__ = (
+        UniqueConstraint("file_id", "sequence", name="uq_cleaning_document_file_sequence"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     file_id: Mapped[str] = mapped_column(
@@ -500,7 +502,9 @@ class CleaningOperation(Base, TimestampMixin):
     provider_resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     state: Mapped[str] = mapped_column(String(24), nullable=False, default="prepared")
     resolution: Mapped[str] = mapped_column(String(64), nullable=False, default="")
-    business_applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    business_applied_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error_code: Mapped[str] = mapped_column(String(64), nullable=False, default="")

@@ -49,7 +49,9 @@ class AcceptanceBudget:
         return amount
 
     @classmethod
-    def from_snapshot(cls, snapshot: dict[str, object], *, fallback_max: object) -> "AcceptanceBudget":
+    def from_snapshot(
+        cls, snapshot: dict[str, object], *, fallback_max: object
+    ) -> "AcceptanceBudget":
         maximum = min(
             _money(snapshot.get("max_yuan", fallback_max)),
             _money(fallback_max),

@@ -45,10 +45,11 @@ def test_runtime_defaults_to_beijing_timezone():
 
 def test_miniapp_interface_document_is_frozen_for_internal_cleaning_changes():
     path = ROOT / "docs/小程序后端与 AI 管理服务接口对接交互版本.md"
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    # Freeze semantic bytes independent of the checkout's CRLF/LF setting.
+    digest = hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     # The contract text freezes event/payload semantics and the approved
     # private-port-8000 policy for knowledge-base management routes.
-    assert digest == "c27dfd18d9b37c27518fa434a68315a1fbd9b3a808fd187d63009bdcb1741946"
+    assert digest == "765d7d162dd79135e9c4cb87108ae8bf2be8ddc5338b2e63fd8a22a3f9b9d444"
 
 
 def test_remote_cleaning_acceptance_uses_anonymous_names_and_covers_new_flow():

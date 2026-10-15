@@ -258,7 +258,9 @@ def prepare_business_chat(
         )
         session.add_all([user_message, assistant_message])
         session.flush()
-        context = build_context(session, conversation, user_hash, exclude_message_id=user_message.id)
+        context = build_context(
+            session, conversation, user_hash, exclude_message_id=user_message.id
+        )
         configured_style = get_style_prompt(session, "business_answer").strip()
         context.inputs.update(
             {

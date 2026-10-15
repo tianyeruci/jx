@@ -68,6 +68,7 @@ Only describe boundaries that actually exist.
 - Cleaning persistence now includes the schema-only source deletion generation/request timestamp from `o2p3q4r5s6t7` and the `cleaning_operation` journal from `p4q5r6s7t8u9`. The latter stores immutable per-operation price/token ceilings and legacy owner guards; it does not store prompts, source正文, filenames, credentials, or complete provider responses. `cleaning_document(file_id, sequence)` is unique and the migration refuses duplicate groups before changing the schema.
 - Tool-examples configuration remains transactionally stored in `AdminSetting` under a kind-scoped key; moments/writing use advanced-chat DSLs with typed Start variables and Dify `conversation_id`, while business DSL and tables remain unchanged.
 - Concurrency/idempotency: one activity document per cleaned output; same-name updates replace the previous Dify document through existing publication replacement; source deletion remains explicit.
+- Cleaning workers use independently renewed DB leases and token/expiry fences for business writes. Provider callbacks persist operation outcomes in separate transactions. Acceptance-run identity and the server cap live in private CleaningBatch metadata and are inherited by per-send operations; upload admission and batch reopening share the existing PostgreSQL admission advisory lock and ordered batch-row locks. This remains within the existing cleaning domain; no new outbox, service, or public budget API is introduced.
 
 ## 10. Errors / Observability / Sensitive Data
 

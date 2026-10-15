@@ -80,13 +80,17 @@ def setup_runner(monkeypatch, tmp_path):
 
 def test_manifest_precedes_first_http_and_resumes_identity(setup_runner):
     module, root, manifest, client, _ = setup_runner
-    runner = module.AcceptanceRunner(base_url="http://api:8000/", input_root=root, manifest_path=manifest)
+    runner = module.AcceptanceRunner(
+        base_url="http://api:8000/", input_root=root, manifest_path=manifest
+    )
     first = json.loads(manifest.read_text(encoding="utf-8"))
     assert first["schema_version"] == 4
     assert first["run_id"] and first["run_fingerprint"]
     assert client.calls == []
     runner.close()
-    resumed = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    resumed = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     assert resumed.report["run_id"] == first["run_id"]
     assert resumed._manifest["run_fingerprint"] == first["run_fingerprint"]
     resumed.close()
@@ -94,7 +98,9 @@ def test_manifest_precedes_first_http_and_resumes_identity(setup_runner):
 
 def test_corrupt_manifest_fails_closed_without_overwrite(setup_runner):
     module, root, manifest, _, _ = setup_runner
-    manifest.write_text('{"schema_version": 4, "kind": "acceptance_cleanup_manifest"}', encoding="utf-8")
+    manifest.write_text(
+        '{"schema_version": 4, "kind": "acceptance_cleanup_manifest"}', encoding="utf-8"
+    )
     original = manifest.read_text(encoding="utf-8")
     with pytest.raises(RuntimeError, match="manifest"):
         module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
@@ -103,9 +109,19 @@ def test_corrupt_manifest_fails_closed_without_overwrite(setup_runner):
 
 def test_uploads_forward_run_pair(setup_runner):
     module, root, manifest, client, _ = setup_runner
-    runner = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
-    runner._upload(case_id="sample", path=root / "sample.md", spec={"strategy": "raw_acceptance", "kb": "general"})
-    data = next(kwargs["data"] for method, path, kwargs in client.calls if method == "POST" and path.endswith("/upload-batches"))
+    runner = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
+    runner._upload(
+        case_id="sample",
+        path=root / "sample.md",
+        spec={"strategy": "raw_acceptance", "kb": "general"},
+    )
+    data = next(
+        kwargs["data"]
+        for method, path, kwargs in client.calls
+        if method == "POST" and path.endswith("/upload-batches")
+    )
     assert data["acceptance_run_id"] == runner._manifest["run_id"]
     assert data["acceptance_run_fingerprint"] == runner._manifest["run_fingerprint"]
     runner.close()
@@ -115,13 +131,19 @@ def test_multi_upload_forwards_run_pair(setup_runner):
     module, root, manifest, client, _ = setup_runner
     second = root / "second.md"
     second.write_text("second synthetic acceptance", encoding="utf-8")
-    runner = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    runner = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     runner._upload_many(
         case_id="multi",
         paths=[root / "sample.md", second],
         spec={"strategy": "raw_acceptance", "kb": "general"},
     )
-    data = next(kwargs["data"] for method, path, kwargs in client.calls if method == "POST" and path.endswith("/upload-batches"))
+    data = next(
+        kwargs["data"]
+        for method, path, kwargs in client.calls
+        if method == "POST" and path.endswith("/upload-batches")
+    )
     assert data["acceptance_run_id"] == runner._manifest["run_id"]
     assert data["acceptance_run_fingerprint"] == runner._manifest["run_fingerprint"]
     runner.close()
@@ -129,9 +151,19 @@ def test_multi_upload_forwards_run_pair(setup_runner):
 
 def test_unknown_approval_is_persisted_and_not_retried(setup_runner):
     module, root, manifest, client, _ = setup_runner
-    runner = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    runner = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     client.fail_approval = True
-    task = [{"mode": "batch", "status": "awaiting_approval", "task_id": "task-1", "candidate_fingerprint": "f" * 64, "estimated_cost_high": "0.01"}]
+    task = [
+        {
+            "mode": "batch",
+            "status": "awaiting_approval",
+            "task_id": "task-1",
+            "candidate_fingerprint": "f" * 64,
+            "estimated_cost_high": "0.01",
+        }
+    ]
     with pytest.raises(RuntimeError, match="unknown"):
         runner._approve_batch_model_tasks(kb="general", batch_id="b", tasks=task)
     persisted = json.loads(manifest.read_text(encoding="utf-8"))
@@ -145,7 +177,9 @@ def test_unknown_approval_is_persisted_and_not_retried(setup_runner):
 
 def test_second_process_cannot_open_same_manifest(setup_runner):
     module, root, manifest, _, _ = setup_runner
-    first = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    first = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     with pytest.raises(RuntimeError, match="另一个验收 runner"):
         module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
     first.close()
@@ -153,12 +187,16 @@ def test_second_process_cannot_open_same_manifest(setup_runner):
 
 def test_direction_baseline_is_separate_from_cleanup_targets(setup_runner):
     module, root, manifest, _, _ = setup_runner
-    first = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    first = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     first._manifest["direction_baseline_codes"] = ["existing"]
     first._manifest["targets"]["direction_codes"] = ["created-by-run"]
     first._write_manifest()
     first.close()
-    resumed = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    resumed = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     assert resumed._initial_direction_codes == {"existing"}
     assert resumed._manifest["targets"]["direction_codes"] == ["created-by-run"]
     resumed.close()
@@ -166,7 +204,9 @@ def test_direction_baseline_is_separate_from_cleanup_targets(setup_runner):
 
 def test_recovered_intent_becomes_unknown_without_second_post(setup_runner):
     module, root, manifest, client, _ = setup_runner
-    first = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    first = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     first._manifest["budget"]["approval_intents"]["task-1"] = {
         "fingerprint": "f" * 64,
         "status": "intent",
@@ -176,13 +216,22 @@ def test_recovered_intent_becomes_unknown_without_second_post(setup_runner):
     first._manifest["budget"]["spent_yuan"] = "0.01"
     first._write_manifest()
     first.close()
-    resumed = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    resumed = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     calls = len(client.calls)
     with pytest.raises(RuntimeError, match="recovered"):
         resumed._approve_batch_model_tasks(
             kb="general",
             batch_id="b",
-            tasks=[{"mode": "batch", "status": "awaiting_approval", "task_id": "task-1", "candidate_fingerprint": "f" * 64}],
+            tasks=[
+                {
+                    "mode": "batch",
+                    "status": "awaiting_approval",
+                    "task_id": "task-1",
+                    "candidate_fingerprint": "f" * 64,
+                }
+            ],
         )
     assert len(client.calls) == calls
     assert json.loads(manifest.read_text(encoding="utf-8"))["budget"]["unknown_holds"]["task-1"]
@@ -193,7 +242,9 @@ def test_disabled_course_dataset_skips_direction_endpoint(setup_runner):
     module, root, manifest, client, settings = setup_runner
     settings.dify_course_dataset_id = ""
     settings.course_catalog_auto_publish = False
-    runner = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    runner = module.AcceptanceRunner(
+        base_url="http://api:8000", input_root=root, manifest_path=manifest
+    )
     assert not any(path.endswith("catalog-directions") for _, path, _ in client.calls)
     assert runner._initial_direction_codes == set()
     runner.close()

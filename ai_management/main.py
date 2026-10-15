@@ -34,6 +34,14 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 
+def _safe_request_resource_path(request: Request) -> str:
+    """Return a route template so path parameters never enter event rows."""
+
+    route = request.scope.get("route")
+    template = getattr(route, "path", None) if route is not None else None
+    return str(template) if template else "/unmatched"
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings = get_settings()
@@ -67,7 +75,7 @@ async def service_error_handler(
             message=exc.message,
             request_id=request_id,
             resource_type="http_request",
-            resource_id=request.url.path,
+            resource_id=_safe_request_resource_path(request),
             details={"method": request.method, "status_code": exc.status_code},
         )
     return JSONResponse(
@@ -101,7 +109,7 @@ async def request_id_middleware(request: Request, call_next):
             message=safe_exception_message(exc),
             request_id=request.state.request_id,
             resource_type="http_request",
-            resource_id=request.url.path,
+            resource_id=_safe_request_resource_path(request),
             details={
                 "method": request.method,
                 "exception_type": type(exc).__name__,
@@ -117,7 +125,7 @@ async def request_id_middleware(request: Request, call_next):
         "request_accepted request_id=%s method=%s path=%s status=%s accept_ms=%s user_hash=%s",
         request.state.request_id,
         request.method,
-        request.url.path,
+        _safe_request_resource_path(request),
         response.status_code,
         int((time.monotonic() - started) * 1000),
         anonymous,

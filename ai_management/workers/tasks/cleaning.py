@@ -34,7 +34,12 @@ from ...cleaning import (
     user_visible_warnings,
     validate_chunking_boundaries,
 )
+from ...cleaning_leases import LeaseHandle, LeaseLost, WorkerLease, fence_file
 from ...cleaning_operations import (
+    acceptance_run_snapshot,
+    adopt_dify_operation,
+    mark_business_applied,
+    mark_response_lost,
     mark_succeeded,
     operation_marker_name,
     prepare_operation,
@@ -47,6 +52,7 @@ from ...models import (
     CleaningBatch,
     CleaningDocument,
     CleaningFile,
+    CleaningOperation,
     DifyPublicationShard,
     ExternalDeletionTask,
     utcnow,
@@ -61,6 +67,24 @@ from ..celery_app import celery_app
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+
+def _publication_operation_callback(operation, *, provider_resource_id=None, error=None):
+    """Persist Dify result independently from the document business session."""
+
+    with SessionLocal() as callback_session:
+        current = callback_session.get(CleaningOperation, operation.id)
+        if current is None or current.operation_token != operation.operation_token:
+            return
+        if error is None:
+            mark_succeeded(
+                callback_session,
+                current,
+                provider_resource_id=provider_resource_id,
+            )
+        else:
+            mark_response_lost(callback_session, current, error_code="TRANSPORT_UNKNOWN")
+        callback_session.commit()
 
 
 class DuplicateActivityEventError(ValueError):
@@ -666,9 +690,9 @@ def _publish_document(
         row.audit_json = audit
         session.commit()
 
-        marker = hashlib.sha256(
-            f"dify:{row.id}:{publication_digest}".encode("utf-8")
-        ).hexdigest()[:32]
+        marker = hashlib.sha256(f"dify:{row.id}:{publication_digest}".encode("utf-8")).hexdigest()[
+            :32
+        ]
         remote_name = operation_marker_name(row.dify_document_name, marker)
         operation = prepare_operation(
             session,
@@ -679,37 +703,44 @@ def _publish_document(
             batch_id=batch.id,
             request_fingerprint=publication_digest,
             provider_marker=marker,
+            **acceptance_run_snapshot(session, batch.id),
         )
-        response = send_admitted_operation(
-            session,
-            operation,
-            daily_limit=Decimal("0"),
-            sender=lambda: client.create_document(
-                remote_name,
-                publication_markdown,
-                doc_form=chunking.doc_form,
-                process_mode=chunking.process_mode,
-                parent_mode=chunking.parent_mode,
-                parent_separator=chunking.parent_separator,
-                parent_max_tokens=chunking.parent_max_tokens,
-                child_separator=chunking.child_separator,
-                child_max_tokens=chunking.child_max_tokens,
-                parent_chunk_overlap=chunking.parent_chunk_overlap,
-                child_chunk_overlap=chunking.child_chunk_overlap,
-            ),
-        )
+        adopted_id = adopt_dify_operation(session, operation, client)
+        if adopted_id:
+            response = (adopted_id, "")
+        else:
+            response = send_admitted_operation(
+                session,
+                operation,
+                daily_limit=Decimal("0"),
+                sender=lambda: client.create_document(
+                    remote_name,
+                    publication_markdown,
+                    doc_form=chunking.doc_form,
+                    process_mode=chunking.process_mode,
+                    parent_mode=chunking.parent_mode,
+                    parent_separator=chunking.parent_separator,
+                    parent_max_tokens=chunking.parent_max_tokens,
+                    child_separator=chunking.child_separator,
+                    child_max_tokens=chunking.child_max_tokens,
+                    parent_chunk_overlap=chunking.parent_chunk_overlap,
+                    child_chunk_overlap=chunking.child_chunk_overlap,
+                ),
+                on_success=lambda result: _publication_operation_callback(
+                    operation,
+                    provider_resource_id=result[0] if isinstance(result, tuple) else str(result),
+                ),
+                on_error=lambda exc: _publication_operation_callback(
+                    operation,
+                    error=exc,
+                ),
+            )
         if response is None:
             if operation.state != "succeeded" or not operation.provider_resource_id:
                 raise RuntimeError("Dify创建操作已被占用且未完成，禁止重复创建")
             document_id, dify_batch_id = operation.provider_resource_id, ""
         else:
             document_id, dify_batch_id = response
-            mark_succeeded(
-                session,
-                operation,
-                provider_resource_id=document_id,
-            )
-            session.commit()
         expected_parent_count = 1 if chunking.parent_mode == "full-doc" else None
         expected_child_counts: list[int] = []
         created_remote_id = document_id
@@ -776,6 +807,7 @@ def _publish_document(
         row.status = "succeeded"
         row.stage = "completed"
         row.retryable = False
+        mark_business_applied(session, operation)
         if batch.strategy_code in {"course_information", "learning_route"}:
             bump_catalog_revision(session)
         if batch.strategy_code == "recent_activity":
@@ -1189,6 +1221,7 @@ def _publish_source_file_unlocked(
     acks_late=True,
 )
 def process_cleaning_file(self, file_id: str) -> bool:
+    lease: WorkerLease | None = None
     try:
         with SessionLocal() as session:
             row = session.scalar(
@@ -1244,6 +1277,19 @@ def process_cleaning_file(self, file_id: str) -> bool:
             ).rowcount
             if claimed != 1:
                 return False
+            # Commit ownership before parsing or touching business rows.  All
+            # subsequent mutations are fenced by this same immutable handle.
+            session.commit()
+            handle = LeaseHandle(
+                CleaningFile,
+                file_id,
+                token,
+                timedelta(minutes=30),
+                frozenset({"processing"}),
+            )
+            lease = WorkerLease(handle, SessionLocal, heartbeat_interval=300.0)
+            lease.start()
+            lease.bind(session)
             session.expire(row)
             row = session.scalar(
                 select(CleaningFile)
@@ -1251,6 +1297,7 @@ def process_cleaning_file(self, file_id: str) -> bool:
                 .options(selectinload(CleaningFile.batch), selectinload(CleaningFile.documents))
             )
             batch = row.batch
+            fence_file(session, row.id, token)
             strategy = STRATEGY_REGISTRY.get(batch.strategy_code)
             if batch.upload_mode != "raw" and strategy is None:
                 raise ValueError("清洗策略已从当前代码中移除")
@@ -1660,6 +1707,10 @@ def process_cleaning_file(self, file_id: str) -> bool:
             resource_id=file_id,
         )
         return True
+    except LeaseLost:
+        # A successor owns the row.  Never run the ordinary failure handler,
+        # which could overwrite its status or enqueue its work.
+        return False
     except Exception as exc:
         logger.exception("cleaning file failed", extra={"file_id": file_id})
         terminal_failure = False
@@ -1676,7 +1727,11 @@ def process_cleaning_file(self, file_id: str) -> bool:
         )
         failure_context: dict[str, Any] = {}
         sensitive_values: tuple[str, ...] = ()
+        if lease is not None and lease.lost.is_set():
+            return False
         with SessionLocal() as session:
+            if lease is not None:
+                lease.bind(session)
             row = session.get(CleaningFile, file_id)
             if row:
                 failure_context = {
@@ -1783,6 +1838,9 @@ def process_cleaning_file(self, file_id: str) -> bool:
             ),
         )
         return False
+    finally:
+        if lease is not None:
+            lease.stop(release=True, release_session_factory=SessionLocal)
 
 
 @celery_app.task(

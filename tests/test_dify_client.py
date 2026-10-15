@@ -49,7 +49,7 @@ def test_decoder_ignores_comments_and_done_marker():
 
 
 def test_decoder_ignores_empty_data_keepalive():
-    assert list(decode_sse_json([b"data:\n\ndata: {\"event\":\"message_end\"}\n\n"])) == [
+    assert list(decode_sse_json([b'data:\n\ndata: {"event":"message_end"}\n\n'])) == [
         {"event": "message_end"}
     ]
 
@@ -82,11 +82,7 @@ def test_unpublished_workflow_error_is_actionable():
 
 
 def test_input_schema_and_whitespace_normalization():
-    parameters = {
-        "user_input_form": [
-            {"text-input": {"variable": "test_value", "required": True}}
-        ]
-    }
+    parameters = {"user_input_form": [{"text-input": {"variable": "test_value", "required": True}}]}
     fields = input_fields(parameters)
     inputs, renamed = normalize_and_validate_inputs({"test_value ": "AAA"}, fields)
     assert inputs == {"test_value": "AAA"}

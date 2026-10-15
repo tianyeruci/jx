@@ -25,15 +25,22 @@ from knowledge_cleaner.consultation_rag import (
 from knowledge_cleaner.consultation_rag import (
     render_case_markdown as render_consultation_rag_case,
 )
+from knowledge_cleaner.dify import DifyKnowledgeClient
 
 from ...cache import cache
+from ...cleaning_leases import LeaseHandle, LeaseLost, WorkerLease, claim_owner, fence_model_task
 from ...cleaning_operations import (
+    acceptance_run_snapshot,
+    adopt_dify_operation,
     conservative_cost,
+    mark_business_applied,
+    mark_response_lost,
     mark_succeeded,
     operation_marker_name,
     prepare_operation,
     prompt_input_upper_bound,
     send_admitted_operation,
+    settle_operation,
 )
 from ...config import get_settings
 from ...course_import import _course_text, _route_text
@@ -57,6 +64,7 @@ from ...models import (
     CleaningBatch,
     CleaningDocument,
     CleaningFile,
+    CleaningOperation,
     DifyPublicationShard,
     ExternalDeletionTask,
     ModelCleaningTask,
@@ -439,6 +447,91 @@ def _estimated_tokens(request: PromptRequest) -> int:
     return max(1, (total_chars + 1) // 2)
 
 
+def _operation_callback(operation, callback) -> None:
+    """Apply a provider result through an operation-only CAS transaction."""
+
+    with SessionLocal() as callback_session:
+        setattr(callback_session, "_operation_callback", True)
+        current = callback_session.get(CleaningOperation, operation.id)
+        if current is None or current.operation_token != operation.operation_token:
+            return
+        callback(callback_session, current)
+        callback_session.commit()
+
+
+def _realtime_operation_success(operation, response) -> None:
+    payload, usage = response
+    usage_valid = (
+        isinstance(usage, dict)
+        and usage.get("usage_complete") is True
+        and isinstance(usage.get("input_tokens"), int)
+        and isinstance(usage.get("output_tokens"), int)
+        and usage["input_tokens"] >= 0
+        and usage["output_tokens"] >= 0
+    )
+
+    def apply(callback_session, current):
+        if usage_valid:
+            actual_cost = conservative_cost(
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                input_rate=Decimal(str(current.input_price_per_million)),
+                output_rate=Decimal(str(current.output_price_per_million)),
+            )
+            mark_succeeded(callback_session, current, actual_cost=actual_cost)
+        else:
+            mark_succeeded(callback_session, current, actual_cost=None)
+
+    _operation_callback(operation, apply)
+
+
+def _operation_response_lost(operation, _exc: Exception) -> None:
+    _operation_callback(
+        operation,
+        lambda callback_session, current: mark_response_lost(
+            callback_session, current, error_code="TRANSPORT_UNKNOWN"
+        ),
+    )
+
+
+def _provider_operation_success(operation, value, resource_id: str | None = None) -> None:
+    _operation_callback(
+        operation,
+        lambda callback_session, current: mark_succeeded(
+            callback_session,
+            current,
+            provider_resource_id=resource_id or str(value),
+        ),
+    )
+
+
+def _settle_batch_provider_operation(task_id: str, provider_batch_id: str, usage) -> None:
+    if not isinstance(usage, dict):
+        return
+    input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+    output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
+    if not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
+        return
+    with SessionLocal() as callback_session:
+        operation = callback_session.scalar(
+            select(CleaningOperation).where(
+                CleaningOperation.owner_id == task_id,
+                CleaningOperation.kind == "bailian_batch_create",
+                CleaningOperation.provider_resource_id == provider_batch_id,
+            )
+        )
+        if operation is None:
+            return
+        actual_cost = conservative_cost(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            input_rate=Decimal(str(operation.input_price_per_million)),
+            output_rate=Decimal(str(operation.output_price_per_million)),
+        )
+        settle_operation(callback_session, operation, actual_cost=actual_cost)
+        callback_session.commit()
+
+
 def _realtime_chat(
     client: BailianClient,
     request: PromptRequest,
@@ -462,11 +555,11 @@ def _realtime_chat(
     messages = build_prompt_messages(request, repair_hint=repair_hint)
     if session is None or model_task is None:
         return client.chat_json(messages, model=model)
+    if model_task.lease_token:
+        fence_model_task(session, model_task.id, model_task.lease_token)
     body = build_model_request_body(messages, model=model)
     request_fingerprint = hashlib.sha256(
-        json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     (
         price_version,
@@ -496,38 +589,19 @@ def _realtime_chat(
         price_valid_until=valid_until,
         input_token_ceiling=prompt_input_upper_bound(messages),
         output_token_ceiling=body["max_tokens"],
+        **acceptance_run_snapshot(session, model_task.batch_id),
     )
     response = send_admitted_operation(
         session,
         operation,
         daily_limit=Decimal(str(settings.cleaning_daily_budget_yuan)),
         sender=lambda: client.chat_json(messages, model=model),
+        on_success=lambda value: _realtime_operation_success(operation, value),
+        on_error=lambda exc: _operation_response_lost(operation, exc),
     )
     if response is None:
         raise ModelNoResponseError("模型操作已由其他 worker 占用，禁止重复发送")
-    payload, usage = response
-    actual_cost = conservative_cost(
-        input_tokens=int(usage.get("input_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
-        input_rate=Decimal(str(input_price)),
-        output_rate=Decimal(str(output_price)),
-    )
-    usage_valid = (
-        isinstance(usage, dict)
-        and usage.get("usage_complete") is True
-        and "input_tokens" in usage
-        and "output_tokens" in usage
-        and isinstance(usage["input_tokens"], int)
-        and isinstance(usage["output_tokens"], int)
-        and usage["input_tokens"] >= 0
-        and usage["output_tokens"] >= 0
-    )
-    if usage_valid:
-        mark_succeeded(session, operation, actual_cost=actual_cost)
-    else:
-        logger.warning("model response missing complete usage; retaining operation hold")
-    session.commit()
-    return payload, usage
+    return response
 
 
 def _batch_artifact_bounds(path: Path) -> tuple[str, int, int, int]:
@@ -562,13 +636,13 @@ def _send_provider_operation(
         operation,
         daily_limit=Decimal(str(settings.cleaning_daily_budget_yuan)),
         sender=sender,
+        on_success=lambda result: _provider_operation_success(operation, result, resource_id),
+        on_error=lambda exc: _operation_response_lost(operation, exc),
     )
     if value is None:
         if operation.state == "succeeded" and operation.provider_resource_id:
             return operation.provider_resource_id
         raise ModelNoResponseError("清洗操作已由其他 worker 占用，禁止重复发送")
-    mark_succeeded(session, operation, provider_resource_id=resource_id or str(value))
-    session.commit()
     return value
 
 
@@ -879,6 +953,9 @@ def maybe_plan_model_task(batch_id: str) -> str | None:
 
     submit_realtime = False
     with SessionLocal() as session:
+        from ...cleaning import _assert_reopen_capacity
+
+        _assert_reopen_capacity(session, batch_id)
         batch = session.scalar(
             select(CleaningBatch)
             .where(CleaningBatch.id == batch_id)
@@ -2183,6 +2260,9 @@ def _plan_post_publication_unlocked(session, batch_id: str) -> list[str]:
 def _plan_post_publication(session, batch_id: str) -> list[str]:
     """Plan post shards under one knowledge-base/contract publication lock."""
 
+    from ...cleaning import _assert_reopen_capacity
+
+    _assert_reopen_capacity(session, batch_id)
     batch = session.get(CleaningBatch, batch_id)
     if batch is None:
         raise ValueError("模型分片规划缺少清洗批次")
@@ -2208,9 +2288,11 @@ def _fallback_failed_model_documents(
     They must retain their original approval/retry semantics instead of being
     silently reinterpreted by a newer worker.
     """
-    from ...cleaning import source_markdown_fallback_enabled
+    from ...cleaning import _assert_reopen_capacity, source_markdown_fallback_enabled
     from .cleaning import _finish_batch, _refresh_file_state
 
+    # Establish admission/batch locks before touching any child document.
+    _assert_reopen_capacity(session, batch_id)
     batch = session.get(CleaningBatch, batch_id)
     if batch is None or batch.strategy_code == "course_route_catalog":
         return False, [], []
@@ -2365,134 +2447,151 @@ def _validate_shard_structure(structure: dict[str, Any], *, item_count: int) -> 
         raise ValueError(f"Dify父块数量不足：{parent_count} < {item_count}")
 
 
-def _finish_model_task(task_id: str) -> None:
+def _finish_model_task(task_id: str, lease_handle: LeaseHandle | None = None) -> None:
     with SessionLocal() as session:
-        task = session.scalar(
-            select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
-        )
-        if task is None:
-            return
-        if task.status == "cancelled":
-            return
-        batch = session.get(CleaningBatch, task.batch_id)
-        task.status = "completed"
-        task.last_error = ""
-        # Model completion changes document statuses directly.  Refresh every
-        # source file before aggregating the batch so a normal strategy with a
-        # review-required document cannot remain falsely in awaiting_model /
-        # processing after the model task is terminal.
-        from .cleaning import _finish_batch, _refresh_file_state
+        lease = WorkerLease(lease_handle, SessionLocal) if lease_handle is not None else None
+        if lease is not None:
+            lease.bind(session)
+        try:
+            _finish_model_task_bound(session, task_id)
+        finally:
+            if lease is not None:
+                lease.unbind(session)
 
-        file_ids = list(
-            session.scalars(select(CleaningFile.id).where(CleaningFile.batch_id == task.batch_id))
+
+def _finish_model_task_bound(session, task_id: str) -> None:
+    from ...cleaning import _assert_reopen_capacity
+
+    task_id_row = session.scalar(select(ModelCleaningTask).where(ModelCleaningTask.id == task_id))
+    if task_id_row is None:
+        return
+    _assert_reopen_capacity(session, task_id_row.batch_id)
+    task = session.scalar(
+        select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
+    )
+    if task is None:
+        return
+    if task.status == "cancelled":
+        return
+    batch = session.get(CleaningBatch, task.batch_id)
+    task.status = "completed"
+    task.last_error = ""
+    # Model completion changes document statuses directly.  Refresh every
+    # source file before aggregating the batch so a normal strategy with a
+    # review-required document cannot remain falsely in awaiting_model /
+    # processing after the model task is terminal.
+    from .cleaning import _finish_batch, _refresh_file_state
+
+    file_ids = list(
+        session.scalars(select(CleaningFile.id).where(CleaningFile.batch_id == task.batch_id))
+    )
+    for file_id in file_ids:
+        _refresh_file_state(session, str(file_id), commit=False)
+    if (
+        batch
+        and batch.strategy_code == "course_route_catalog"
+        and settings.course_catalog_auto_publish
+    ):
+        catalog_documents = list(
+            session.scalars(
+                select(CleaningDocument).join(CleaningFile).where(CleaningFile.batch_id == batch.id)
+            )
         )
-        for file_id in file_ids:
-            _refresh_file_state(session, str(file_id), commit=False)
-        if (
-            batch
-            and batch.strategy_code == "course_route_catalog"
-            and settings.course_catalog_auto_publish
-        ):
-            catalog_documents = list(
-                session.scalars(
-                    select(CleaningDocument)
-                    .join(CleaningFile)
-                    .where(CleaningFile.batch_id == batch.id)
+        if any(item.status == "failed" for item in catalog_documents):
+            # A catalogue source is atomic.  Successful candidates must
+            # not be published when a sibling model result failed.
+            for item in catalog_documents:
+                if item.status not in {"failed", "excluded"}:
+                    item.status = "failed"
+                    item.stage = "failed"
+                    item.error_code = "CATALOG_AUTO_PUBLISH_BLOCKED"
+                    item.error_message = "同源课程目录存在模型失败条目，整文件未发布"
+                    item.retryable = False
+            # The first refresh ran before the atomic sibling failure was
+            # applied, so refresh again to prevent a terminal failed
+            # catalogue from being left at file-level ``processing``.
+            for file_id in file_ids:
+                _refresh_file_state(session, str(file_id), commit=False)
+            _finish_batch(session, batch.id)
+            session.commit()
+            return
+    if batch and batch.strategy_code in POST_STRATEGIES:
+        # A batch can contain a publishable post file and an all-review
+        # file.  Refresh every file before queuing shards so the latter
+        # never remains falsely stuck in awaiting_model.
+        shard_ids = _plan_post_publication(session, batch.id)
+        if shard_ids:
+            batch.status = "partially_completed"
+        else:
+            _finish_batch(session, batch.id)
+        session.commit()
+        for shard_id in shard_ids:
+            publish_dify_shard.apply_async(args=[shard_id], queue="ai_publication")
+    elif batch:
+        pending_documents = list(
+            session.execute(
+                select(CleaningDocument.file_id, CleaningDocument.id)
+                .join(CleaningFile)
+                .where(
+                    CleaningFile.batch_id == batch.id,
+                    CleaningDocument.status == "pending",
+                )
+                .order_by(
+                    CleaningFile.created_at,
+                    CleaningDocument.sequence,
                 )
             )
-            if any(item.status == "failed" for item in catalog_documents):
-                # A catalogue source is atomic.  Successful candidates must
-                # not be published when a sibling model result failed.
-                for item in catalog_documents:
-                    if item.status not in {"failed", "excluded"}:
-                        item.status = "failed"
-                        item.stage = "failed"
-                        item.error_code = "CATALOG_AUTO_PUBLISH_BLOCKED"
-                        item.error_message = "同源课程目录存在模型失败条目，整文件未发布"
-                        item.retryable = False
-                # The first refresh ran before the atomic sibling failure was
-                # applied, so refresh again to prevent a terminal failed
-                # catalogue from being left at file-level ``processing``.
-                for file_id in file_ids:
-                    _refresh_file_state(session, str(file_id), commit=False)
-                _finish_batch(session, batch.id)
-                session.commit()
-                return
-        if batch and batch.strategy_code in POST_STRATEGIES:
-            # A batch can contain a publishable post file and an all-review
-            # file.  Refresh every file before queuing shards so the latter
-            # never remains falsely stuck in awaiting_model.
-            shard_ids = _plan_post_publication(session, batch.id)
-            if shard_ids:
-                batch.status = "partially_completed"
-            else:
-                _finish_batch(session, batch.id)
-            session.commit()
-            for shard_id in shard_ids:
-                publish_dify_shard.apply_async(args=[shard_id], queue="ai_publication")
-        elif batch:
-            pending_documents = list(
-                session.execute(
-                    select(CleaningDocument.file_id, CleaningDocument.id)
-                    .join(CleaningFile)
-                    .where(
-                        CleaningFile.batch_id == batch.id,
-                        CleaningDocument.status == "pending",
-                    )
-                    .order_by(
-                        CleaningFile.created_at,
-                        CleaningDocument.sequence,
-                    )
+        )
+        first_document_by_file: dict[str, str] = {}
+        for file_id, document_id in pending_documents:
+            first_document_by_file.setdefault(str(file_id), str(document_id))
+        if first_document_by_file:
+            publication_document_ids = list(first_document_by_file.values())
+        else:
+            publication_document_ids = []
+        has_pending = bool(first_document_by_file)
+        if has_pending:
+            batch.status = "processing"
+        else:
+            remaining = session.scalar(
+                select(CleaningDocument.id)
+                .join(CleaningFile)
+                .where(
+                    CleaningFile.batch_id == batch.id,
+                    CleaningDocument.status.in_(
+                        (
+                            "awaiting_model",
+                            "model_processing",
+                            "pending",
+                            "processing",
+                            "staged",
+                        )
+                    ),
                 )
+                .limit(1)
             )
-            first_document_by_file: dict[str, str] = {}
-            for file_id, document_id in pending_documents:
-                first_document_by_file.setdefault(str(file_id), str(document_id))
-            if first_document_by_file:
-                from .cleaning import process_cleaning_document
+            if remaining is None:
+                from .cleaning import _finish_batch
 
-                for document_id in first_document_by_file.values():
-                    process_cleaning_document.apply_async(
-                        args=[document_id], queue="ai_publication"
-                    )
-            has_pending = bool(first_document_by_file)
-            if has_pending:
-                batch.status = "processing"
-            else:
-                remaining = session.scalar(
-                    select(CleaningDocument.id)
-                    .join(CleaningFile)
-                    .where(
-                        CleaningFile.batch_id == batch.id,
-                        CleaningDocument.status.in_(
-                            (
-                                "awaiting_model",
-                                "model_processing",
-                                "pending",
-                                "processing",
-                                "staged",
-                            )
-                        ),
-                    )
-                    .limit(1)
-                )
-                if remaining is None:
-                    from .cleaning import _finish_batch
+                _finish_batch(session, batch.id)
+        session.commit()
+        if publication_document_ids:
+            from .cleaning import process_cleaning_document
 
-                    _finish_batch(session, batch.id)
-            session.commit()
+            for document_id in publication_document_ids:
+                process_cleaning_document.apply_async(args=[document_id], queue="ai_publication")
 
 
-def _terminalize_disabled_model_task(session, task: ModelCleaningTask, batch: CleaningBatch) -> None:
+def _terminalize_disabled_model_task(
+    session, task: ModelCleaningTask, batch: CleaningBatch
+) -> None:
     """Close retired course work without touching provider state."""
 
     task.status = "failed"
     task.last_error = "STRATEGY_DISABLED"
     task.lease_token = None
     task.lease_expires_at = None
-    for file_row in session.scalars(
-        select(CleaningFile).where(CleaningFile.batch_id == batch.id)
-    ):
+    for file_row in session.scalars(select(CleaningFile).where(CleaningFile.batch_id == batch.id)):
         for document in session.scalars(
             select(CleaningDocument).where(CleaningDocument.file_id == file_row.id)
         ):
@@ -2518,6 +2617,8 @@ def _terminalize_disabled_model_task(session, task: ModelCleaningTask, batch: Cl
 )
 def process_realtime_model_task(self, task_id: str) -> bool:
     client: BailianClient | None = None
+    lease: WorkerLease | None = None
+    lease_handle: LeaseHandle | None = None
     fallback_pending_ids: list[str] = []
     fallback_shard_ids: list[str] = []
     try:
@@ -2561,6 +2662,16 @@ def process_realtime_model_task(self, task_id: str) -> bool:
             if task is None:
                 return False
             session.commit()
+            lease_handle = LeaseHandle(
+                ModelCleaningTask,
+                task_id,
+                token,
+                timedelta(minutes=30),
+                frozenset({"running"}),
+            )
+            lease = WorkerLease(lease_handle, SessionLocal, heartbeat_interval=300.0)
+            lease.start()
+            lease.bind(session)
             counts = {"succeeded": 0, "excluded": 0, "review": 0, "failed": 0}
             usage = {"input_tokens": 0, "output_tokens": 0}
             for page in _iter_realtime_document_pages(session, batch.id):
@@ -2575,6 +2686,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                     document.audit_json = audit
                     session.commit()
                     payload: dict[str, Any] | None = None
+                    repaired = False
                     try:
                         request = _request(document, batch.strategy_code)
                         _store_model_review_request_context(
@@ -2762,15 +2874,42 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 source_chunking=source_chunking,
                             )
                     _count_model_result(counts, document)
+                    # A contract-invalid generation-0 response can be
+                    # replaced by generation 1.  Both successful provider
+                    # operations have been consumed by this projection and
+                    # must be fenced in the same transaction; unrelated
+                    # unknown/failed rows remain untouched.
+                    operations = session.scalars(
+                        select(CleaningOperation).where(
+                            CleaningOperation.owner_id == task.id,
+                            CleaningOperation.kind == "bailian_realtime_call",
+                            CleaningOperation.ordinal == document.sequence,
+                            CleaningOperation.state == "succeeded",
+                            CleaningOperation.provider_marker.in_(
+                                [
+                                    f"realtime:{task.id}:{request.item_id}:0",
+                                    f"realtime:{task.id}:{request.item_id}:1",
+                                ]
+                            ),
+                        )
+                    ).all()
+                    for operation in operations:
+                        mark_business_applied(session, operation)
                     session.commit()
             task.result_counts = counts
             task.actual_usage = usage
             session.commit()
-        _finish_model_task(task_id)
+        _finish_model_task(task_id, lease_handle)
         return True
+    except LeaseLost:
+        return False
     except Exception as exc:
         logger.exception("realtime model cleaning task failed")
+        if lease is not None and lease.lost.is_set():
+            return False
         with SessionLocal() as session:
+            if lease is not None:
+                lease.bind(session)
             task = session.get(ModelCleaningTask, task_id)
             if task is not None:
                 task.status = "failed"
@@ -2809,10 +2948,16 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                     ),
                     session=session,
                 )
-                session.commit()
+                try:
+                    session.commit()
+                except LeaseLost:
+                    session.rollback()
+                    return False
         _queue_publication_outputs(fallback_pending_ids, fallback_shard_ids)
         return False
     finally:
+        if lease is not None:
+            lease.stop(release=True, release_session_factory=SessionLocal)
         if client:
             client.close()
 
@@ -2873,11 +3018,16 @@ def _recover_created_provider_batches(
     provider_batch_ids: list[str],
     provider_input_file_ids: list[str],
     reason: str,
+    lease_handle: LeaseHandle | None = None,
 ) -> bool | str:
     """Persist remote IDs after a commit failure in the create window."""
     if not provider_batch_ids:
         return False
     with SessionLocal() as session:
+        recovery_lease = WorkerLease(lease_handle, SessionLocal) if lease_handle else None
+        if recovery_lease is not None:
+            recovery_lease.bind(session)
+            recovery_lease.fence(session)
         task = session.scalar(
             select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
         )
@@ -2893,6 +3043,8 @@ def _recover_created_provider_batches(
             task.provider_input_file_ids = list(provider_input_file_ids)
             task.last_error = reason[:2000]
             session.commit()
+            if recovery_lease is not None:
+                recovery_lease.unbind(session)
             return "cancelled"
         task.provider_batch_ids = list(provider_batch_ids)
         task.provider_batch_id = provider_batch_ids[0]
@@ -2910,6 +3062,8 @@ def _recover_created_provider_batches(
             document.status = "model_processing"
             document.stage = "model_batch_running"
         session.commit()
+        if recovery_lease is not None:
+            recovery_lease.unbind(session)
     return True
 
 
@@ -2921,12 +3075,24 @@ def _recover_created_provider_batches(
 )
 def submit_batch_model_task(self, task_id: str) -> bool:
     client: BailianClient | None = None
+    lease: WorkerLease | None = None
+    lease_handle: LeaseHandle | None = None
     created_batch_ids: list[str] = []
     created_input_ids: list[str] = []
     fallback_pending_ids: list[str] = []
     fallback_shard_ids: list[str] = []
     try:
         with SessionLocal() as session:
+            lease_handle = claim_owner(
+                session,
+                ModelCleaningTask,
+                task_id,
+                {"approved", "batch_uploading", "batch_running", "validating"},
+                ttl=timedelta(minutes=30),
+            )
+            lease = WorkerLease(lease_handle, SessionLocal, heartbeat_interval=300.0)
+            lease.start()
+            lease.bind(session)
             task = session.scalar(
                 select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
             )
@@ -2995,6 +3161,24 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                     batch,
                     _iter_documents_for_batch(session, task.batch_id),
                 )
+                frozen_artifacts = {}
+                for ordinal, path in enumerate(paths):
+                    artifact_fingerprint, request_count, input_ceiling, output_ceiling = (
+                        _batch_artifact_bounds(path)
+                    )
+                    frozen_artifacts[str(ordinal)] = {
+                        "ordinal": ordinal,
+                        "fingerprint": artifact_fingerprint,
+                        "request_count": request_count,
+                        "input_token_ceiling": input_ceiling,
+                        "output_token_ceiling": output_ceiling,
+                    }
+                task.result_counts = {
+                    **(task.result_counts or {}),
+                    "batch_artifacts": frozen_artifacts,
+                    "batch_artifacts_complete": True,
+                    "batch_artifact_count": len(frozen_artifacts),
+                }
                 session.commit()
                 input_ids: list[str] = []
                 batch_ids: list[str] = []
@@ -3007,21 +3191,10 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                     if task is None or task.status != "batch_uploading":
                         session.rollback()
                         return False
-                    artifact_fingerprint, _request_count, input_ceiling, output_ceiling = (
-                        _batch_artifact_bounds(path)
-                    )
-                    artifact_index = dict(task.result_counts or {})
-                    artifacts = dict(artifact_index.get("batch_artifacts") or {})
-                    artifacts[str(len(input_ids))] = {
-                        "path": str(path),
-                        "fingerprint": artifact_fingerprint,
-                        "request_count": _request_count,
-                        "input_token_ceiling": input_ceiling,
-                        "output_token_ceiling": output_ceiling,
-                    }
-                    artifact_index["batch_artifacts"] = artifacts
-                    task.result_counts = artifact_index
-                    session.commit()
+                    descriptor = frozen_artifacts[str(len(input_ids))]
+                    artifact_fingerprint = descriptor["fingerprint"]
+                    input_ceiling = descriptor["input_token_ceiling"]
+                    output_ceiling = descriptor["output_token_ceiling"]
                     upload_operation = prepare_operation(
                         session,
                         kind="bailian_file_upload",
@@ -3034,6 +3207,7 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                         provider_marker=f"batch-upload:{artifact_fingerprint[:32]}",
                         input_token_ceiling=input_ceiling,
                         output_token_ceiling=output_ceiling,
+                        **acceptance_run_snapshot(session, task.batch_id),
                     )
                     input_id = _send_provider_operation(
                         session,
@@ -3052,6 +3226,7 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                         _cleanup_cancelled_batch_input(client, task_id, input_id)
                         return False
                     task.provider_input_file_ids = list(input_ids)
+                    mark_business_applied(session, upload_operation)
                     session.commit()
                     task = session.scalar(
                         select(ModelCleaningTask)
@@ -3062,9 +3237,11 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                         session.rollback()
                         _cleanup_cancelled_batch_input(client, task_id, input_id)
                         return False
-                    version, effective, valid_until, input_price, output_price, _discount = (
+                    version, effective, valid_until, input_price, output_price, discount = (
                         _price_snapshot("batch")
                     )
+                    input_price = Decimal(str(input_price)) * Decimal(str(discount))
+                    output_price = Decimal(str(output_price)) * Decimal(str(discount))
                     create_operation = prepare_operation(
                         session,
                         kind="bailian_batch_create",
@@ -3077,13 +3254,14 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                         provider_marker=f"batch-create:{artifact_fingerprint[:32]}",
                         price_model=task.model,
                         price_mode="batch",
-                        input_price_per_million=Decimal(str(input_price)),
-                        output_price_per_million=Decimal(str(output_price)),
+                        input_price_per_million=input_price,
+                        output_price_per_million=output_price,
                         price_version=version,
                         price_effective_date=effective,
                         price_valid_until=valid_until,
                         input_token_ceiling=input_ceiling,
                         output_token_ceiling=output_ceiling,
+                        **acceptance_run_snapshot(session, task.batch_id),
                     )
                     batch_id = _send_provider_operation(
                         session,
@@ -3111,6 +3289,8 @@ def submit_batch_model_task(self, task_id: str) -> bool:
             session.commit()
         poll_batch_model_task.apply_async(args=[task_id], queue="ai_model_batch", countdown=60)
         return True
+    except LeaseLost:
+        return False
     except Exception as exc:
         logger.exception("batch model submit failed")
         if created_batch_ids:
@@ -3150,6 +3330,8 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                 )
         replan_batch_id = ""
         with SessionLocal() as session:
+            if lease is not None:
+                lease.bind(session)
             task = session.scalar(
                 select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
             )
@@ -3269,6 +3451,8 @@ def submit_batch_model_task(self, task_id: str) -> bool:
             maybe_plan_model_task(replan_batch_id)
         return False
     finally:
+        if lease is not None:
+            lease.stop(release=True, release_session_factory=SessionLocal)
         if client:
             client.close()
 
@@ -3293,6 +3477,48 @@ def _parse_provider_output(content: bytes) -> dict[str, dict[str, Any]]:
             "usage": body.get("usage") or {},
         }
     return results
+
+
+def _parse_provider_usage(content: bytes) -> tuple[set[str], dict[str, int], bool]:
+    """Read usage from either a Batch output or error JSONL file.
+
+    Error rows can still carry billable usage.  A malformed row, duplicate
+    custom_id, or missing usage keeps settlement held; it must never be
+    converted to zero by the recovery path.
+    """
+
+    ids: set[str] = set()
+    totals = {"prompt_tokens": 0, "completion_tokens": 0}
+    complete = True
+    for line_number, raw in enumerate(content.splitlines(), start=1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except Exception:
+            complete = False
+            continue
+        custom_id = str(row.get("custom_id") or "")
+        if not custom_id or custom_id in ids:
+            complete = False
+            continue
+        ids.add(custom_id)
+        response = row.get("response") or {}
+        body = response.get("body") or {}
+        usage = body.get("usage") or (row.get("error") or {}).get("usage") or {}
+        prompt_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+        completion_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
+        if (
+            not isinstance(prompt_tokens, int)
+            or not isinstance(completion_tokens, int)
+            or prompt_tokens < 0
+            or completion_tokens < 0
+        ):
+            complete = False
+            continue
+        totals["prompt_tokens"] += prompt_tokens
+        totals["completion_tokens"] += completion_tokens
+    return ids, totals, complete
 
 
 def _delete_provider_files(
@@ -3484,6 +3710,8 @@ def poll_batch_model_task(self, task_id: str) -> bool:
         lock_context.__exit__(None, None, None)
         return False
     client: BailianClient | None = None
+    lease: WorkerLease | None = None
+    lease_handle: LeaseHandle | None = None
     fallback_pending_ids: list[str] = []
     fallback_shard_ids: list[str] = []
     created_repair_batch_ids: list[str] = []
@@ -3491,6 +3719,16 @@ def poll_batch_model_task(self, task_id: str) -> bool:
     try:
         client = _client()
         with SessionLocal() as session:
+            lease_handle = claim_owner(
+                session,
+                ModelCleaningTask,
+                task_id,
+                {"approved", "batch_uploading", "batch_running", "validating"},
+                ttl=timedelta(minutes=30),
+            )
+            lease = WorkerLease(lease_handle, SessionLocal, heartbeat_interval=300.0)
+            lease.start()
+            lease.bind(session)
             task = session.scalar(
                 select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
             )
@@ -3526,7 +3764,14 @@ def poll_batch_model_task(self, task_id: str) -> bool:
             active_batch_ids: list[str] = []
             fetched_statuses: list[dict[str, Any]] = []
             for provider_batch_id in provider_batch_ids:
-                status = client.get_batch(provider_batch_id)
+                cached_status = previous_terminal.get(provider_batch_id)
+                if (
+                    isinstance(cached_status, dict)
+                    and str(cached_status.get("status") or "") in PROVIDER_TERMINAL
+                ):
+                    status = dict(cached_status)
+                else:
+                    status = client.get_batch(provider_batch_id)
                 status = {**status, "provider_batch_id": provider_batch_id}
                 if str(status.get("status") or "") in PROVIDER_TERMINAL:
                     previous_terminal[provider_batch_id] = status
@@ -3554,12 +3799,9 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                 # the watchdog can replay the exact terminal result instead of
                 # treating the task as an approval-only orphan.
                 task.result_counts["provider_terminal_batches"] = previous_terminal
-            if active_batch_ids:
-                task.provider_batch_ids = active_batch_ids
-                task.provider_batch_id = active_batch_ids[0]
-            else:
-                task.provider_batch_ids = []
-                task.provider_batch_id = None
+            retained_batch_ids = sorted(set(active_batch_ids) | set(previous_terminal))
+            task.provider_batch_ids = retained_batch_ids
+            task.provider_batch_id = retained_batch_ids[0] if retained_batch_ids else None
             state_values = {str(item.get("status") or "") for item in statuses}
             if active_batch_ids:
                 # A provider Batch can legitimately remain in progress for its
@@ -3603,10 +3845,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                     and batch.strategy_code == "course_route_catalog"
                     and settings.course_catalog_auto_publish
                 )
-                task.status = "failed" if auto_catalog else "awaiting_approval"
-                if not auto_catalog:
-                    task.approval_fingerprint = ""
-                    task.approved_at = None
+                terminal_task_status = "failed" if auto_catalog else "awaiting_approval"
                 task.provider_batch_id = None
                 task.provider_batch_ids = []
                 task.provider_input_file_ids = []
@@ -3634,7 +3873,13 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                         document.error_message = "Batch未完成，需重新确认费用后重试"
                     if batch:
                         batch.status = "awaiting_model_approval"
+                fallback_applied = False
                 if batch is not None:
+                    # Release the task row lock acquired by the polling
+                    # snapshot before fallback admission takes the global
+                    # admission/batch locks.  Fallback re-reads its batch and
+                    # child rows under that lock order.
+                    session.commit()
                     fallback_applied, fallback_pending_ids, fallback_shard_ids = (
                         _fallback_failed_model_documents(
                             session,
@@ -3644,10 +3889,15 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                         )
                     )
                     if fallback_applied:
-                        task.status = "failed"
-                        task.approval_fingerprint = ""
-                        task.approved_at = None
                         batch.status = "processing"
+                # Keep the lease's allowed status while committing the
+                # terminal provider facts above.  Now that fallback has
+                # completed under admission/batch locks, publish the final
+                # task transition in the same transaction.
+                task.status = terminal_task_status
+                if not auto_catalog or fallback_applied:
+                    task.approval_fingerprint = ""
+                    task.approved_at = None
                 session.commit()
                 _cleanup_provider_files_for_task(client, task_id, cleanup_file_ids)
                 _queue_publication_outputs(fallback_pending_ids, fallback_shard_ids)
@@ -3673,6 +3923,20 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                 return False
 
             results: dict[str, dict[str, Any]] = {}
+            output_to_provider = {
+                str(status.get("output_file_id")): str(provider_id)
+                for provider_id, status in previous_terminal.items()
+                if isinstance(status, dict) and status.get("output_file_id")
+            }
+            error_to_provider = {
+                str(status.get("error_file_id")): str(provider_id)
+                for provider_id, status in previous_terminal.items()
+                if isinstance(status, dict) and status.get("error_file_id")
+            }
+            batch_usage: dict[str, dict[str, int]] = {}
+            batch_usage_complete: dict[str, bool] = {}
+            returned_ids: set[str] = set()
+            error_fetch_failed = False
             try:
                 for output_id in output_ids:
                     try:
@@ -3706,17 +3970,84 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                     if overlap:
                         raise ValueError(f"Batch跨文件custom_id重复：{sorted(overlap)[:3]}")
                     results.update(parsed)
+                    returned_ids.update(parsed)
+                    provider_id = output_to_provider.get(str(output_id))
+                    if provider_id:
+                        totals = batch_usage.setdefault(
+                            provider_id, {"prompt_tokens": 0, "completion_tokens": 0}
+                        )
+                        complete = True
+                        for item in parsed.values():
+                            item_usage = item.get("usage") or {}
+                            prompt_tokens = item_usage.get("prompt_tokens")
+                            completion_tokens = item_usage.get("completion_tokens")
+                            if not isinstance(prompt_tokens, int) or not isinstance(
+                                completion_tokens, int
+                            ):
+                                complete = False
+                                break
+                            totals["prompt_tokens"] += prompt_tokens
+                            totals["completion_tokens"] += completion_tokens
+                        batch_usage_complete[provider_id] = complete
+                for error_id in error_ids:
+                    try:
+                        content = client.get_file_content(error_id)
+                    except Exception as exc:
+                        # Error JSONL is part of the exact usage/custom_id
+                        # evidence.  Keep terminal IDs and retry polling; do
+                        # not project, repair, settle, or enqueue cleanup.
+                        error_fetch_failed = True
+                        task.last_error = (
+                            "百炼 Batch 错误文件暂时不可读取，保留供应商结果并重试："
+                            + safe_exception_message(exc, limit=1800)
+                        )[:2000]
+                        break
+                    error_custom_ids, error_totals, complete = _parse_provider_usage(content)
+                    overlap = returned_ids & error_custom_ids
+                    if overlap:
+                        raise ValueError(
+                            f"Batch跨输出/错误文件custom_id重复：{sorted(overlap)[:3]}"
+                        )
+                    returned_ids.update(error_custom_ids)
+                    provider_id = error_to_provider.get(str(error_id))
+                    if provider_id:
+                        totals = batch_usage.setdefault(
+                            provider_id, {"prompt_tokens": 0, "completion_tokens": 0}
+                        )
+                        totals["prompt_tokens"] += error_totals["prompt_tokens"]
+                        totals["completion_tokens"] += error_totals["completion_tokens"]
+                        batch_usage_complete[provider_id] = (
+                            batch_usage_complete.get(provider_id, True) and complete
+                        )
+                if error_fetch_failed:
+                    task.status = "batch_running"
+                    if batch is not None:
+                        batch.status = "model_batch_running"
+                    session.commit()
+                    poll_batch_model_task.apply_async(
+                        args=[task_id], queue="ai_model_batch", countdown=60
+                    )
+                    return True
                 expected_ids = {
                     build_custom_id(_request(document, batch.strategy_code), task.prompt_version)
                     for document in _iter_documents_for_batch(session, task.batch_id)
                 }
-                unknown_ids = set(results) - expected_ids
+                unknown_ids = returned_ids - expected_ids
                 if unknown_ids:
                     raise ValueError(
                         f"Batch结果包含不属于当前候选集的custom_id：{sorted(unknown_ids)[:3]}"
                     )
             except Exception as exc:
                 if abort_if_model_task_cancelled():
+                    return False
+                # abort_if_model_task_cancelled() locks the task to make the
+                # cancellation decision.  Drop that lock before the terminal
+                # error transition, whose fallback path acquires admission
+                # and batch locks first.
+                session.rollback()
+                task = session.get(ModelCleaningTask, task_id)
+                batch = session.get(CleaningBatch, task.batch_id) if task else None
+                if task is None or batch is None:
                     return False
                 cleanup_file_ids = [
                     *(task.provider_input_file_ids or []),
@@ -3811,6 +4142,18 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                     elif retry_count == 100:
                         small_retry_documents.clear()
             task.actual_usage = usage
+            for provider_id, provider_usage in batch_usage.items():
+                if batch_usage_complete.get(provider_id):
+                    _settle_batch_provider_operation(task_id, provider_id, provider_usage)
+                    operation = session.scalar(
+                        select(CleaningOperation).where(
+                            CleaningOperation.owner_id == task_id,
+                            CleaningOperation.kind == "bailian_batch_create",
+                            CleaningOperation.provider_resource_id == provider_id,
+                        )
+                    )
+                    if operation is not None:
+                        mark_business_applied(session, operation)
             retry_round = int((task.result_counts or {}).get("retry_round") or 0)
             if retry_count and retry_round < 1:
                 old_file_ids = [
@@ -3918,6 +4261,24 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             _iter_documents_for_batch(session, task.batch_id),
                             repair_hints=retry_hints,
                         )
+                        frozen_repair_artifacts = {}
+                        for ordinal, path in enumerate(retry_paths):
+                            artifact_fingerprint, request_count, input_ceiling, output_ceiling = (
+                                _batch_artifact_bounds(path)
+                            )
+                            frozen_repair_artifacts[str(ordinal)] = {
+                                "ordinal": ordinal,
+                                "fingerprint": artifact_fingerprint,
+                                "request_count": request_count,
+                                "input_token_ceiling": input_ceiling,
+                                "output_token_ceiling": output_ceiling,
+                            }
+                        task.result_counts = {
+                            **(task.result_counts or {}),
+                            "repair_batch_artifacts": frozen_repair_artifacts,
+                            "repair_batch_artifacts_complete": True,
+                            "repair_batch_artifact_count": len(frozen_repair_artifacts),
+                        }
                         session.commit()
                         retry_input_ids: list[str] = []
                         retry_batch_ids: list[str] = []
@@ -3944,21 +4305,10 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 "validating",
                             }:
                                 return abort_cancelled_repair_submission()
-                            artifact_fingerprint, _request_count, input_ceiling, output_ceiling = (
-                                _batch_artifact_bounds(path)
-                            )
-                            artifact_index = dict(task.result_counts or {})
-                            artifacts = dict(artifact_index.get("repair_batch_artifacts") or {})
-                            artifacts[str(len(retry_input_ids))] = {
-                                "path": str(path),
-                                "fingerprint": artifact_fingerprint,
-                                "request_count": _request_count,
-                                "input_token_ceiling": input_ceiling,
-                                "output_token_ceiling": output_ceiling,
-                            }
-                            artifact_index["repair_batch_artifacts"] = artifacts
-                            task.result_counts = artifact_index
-                            session.commit()
+                            descriptor = frozen_repair_artifacts[str(len(retry_input_ids))]
+                            artifact_fingerprint = descriptor["fingerprint"]
+                            input_ceiling = descriptor["input_token_ceiling"]
+                            output_ceiling = descriptor["output_token_ceiling"]
                             upload_operation = prepare_operation(
                                 session,
                                 kind="bailian_file_upload",
@@ -3972,6 +4322,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 provider_marker=f"repair-upload:{artifact_fingerprint[:32]}",
                                 input_token_ceiling=input_ceiling,
                                 output_token_ceiling=output_ceiling,
+                                **acceptance_run_snapshot(session, task.batch_id),
                             )
                             input_id = _send_provider_operation(
                                 session,
@@ -3991,6 +4342,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             }:
                                 return abort_cancelled_repair_submission()
                             task.provider_input_file_ids = list(retry_input_ids)
+                            mark_business_applied(session, upload_operation)
                             session.commit()
                             task = session.scalar(
                                 select(ModelCleaningTask)
@@ -4002,9 +4354,11 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 "validating",
                             }:
                                 return abort_cancelled_repair_submission()
-                            version, effective, valid_until, input_price, output_price, _discount = (
+                            version, effective, valid_until, input_price, output_price, discount = (
                                 _price_snapshot("batch")
                             )
+                            input_price = Decimal(str(input_price)) * Decimal(str(discount))
+                            output_price = Decimal(str(output_price)) * Decimal(str(discount))
                             create_operation = prepare_operation(
                                 session,
                                 kind="bailian_batch_create",
@@ -4018,13 +4372,14 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 provider_marker=f"repair-create:{artifact_fingerprint[:32]}",
                                 price_model=task.model,
                                 price_mode="batch",
-                                input_price_per_million=Decimal(str(input_price)),
-                                output_price_per_million=Decimal(str(output_price)),
+                                input_price_per_million=input_price,
+                                output_price_per_million=output_price,
                                 price_version=version,
                                 price_effective_date=effective,
                                 price_valid_until=valid_until,
                                 input_token_ceiling=input_ceiling,
                                 output_token_ceiling=output_ceiling,
+                                **acceptance_run_snapshot(session, task.batch_id),
                             )
                             retry_batch_id = _send_provider_operation(
                                 session,
@@ -4073,6 +4428,27 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                         }:
                             return abort_cancelled_repair_submission()
                     if not retry_batch_ids:
+                        # The preceding provider facts are already durable.
+                        # Release the poller's task lock, acquire admission
+                        # and batch locks first, then re-lock the task before
+                        # mutating child documents.
+                        session.rollback()
+                        from ...cleaning import _assert_reopen_capacity
+
+                        _assert_reopen_capacity(session, task.batch_id)
+                        task = session.scalar(
+                            select(ModelCleaningTask)
+                            .where(ModelCleaningTask.id == task_id)
+                            .with_for_update()
+                        )
+                        if task is None or task.status not in {
+                            "batch_running",
+                            "validating",
+                        }:
+                            return abort_cancelled_repair_submission()
+                        batch = session.get(CleaningBatch, task.batch_id)
+                        if batch is None:
+                            return abort_cancelled_repair_submission()
                         retry_documents = list(
                             session.scalars(
                                 select(CleaningDocument)
@@ -4227,9 +4603,11 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                 provider_file_ids=cleanup_file_ids,
             )
             session.commit()
-        _finish_model_task(task_id)
+        _finish_model_task(task_id, lease_handle)
         _cleanup_provider_files_for_task(client, task_id, cleanup_file_ids)
         return True
+    except LeaseLost:
+        return False
     except Exception as exc:
         logger.exception("batch model polling failed")
         if created_repair_batch_ids:
@@ -4265,6 +4643,8 @@ def poll_batch_model_task(self, task_id: str) -> bool:
         reschedule = True
         try:
             with SessionLocal() as session:
+                if lease is not None:
+                    lease.bind(session)
                 task = session.get(ModelCleaningTask, task_id)
                 if (
                     task is None
@@ -4283,6 +4663,8 @@ def poll_batch_model_task(self, task_id: str) -> bool:
             poll_batch_model_task.apply_async(args=[task_id], queue="ai_model_batch", countdown=60)
         return False
     finally:
+        if lease is not None:
+            lease.stop(release=True, release_session_factory=SessionLocal)
         if client:
             client.close()
         lock_context.__exit__(None, None, None)
@@ -4297,8 +4679,6 @@ def poll_batch_model_task(self, task_id: str) -> bool:
 def publish_dify_shard(self, shard_id: str) -> bool:
     from datetime import datetime
     from zoneinfo import ZoneInfo
-
-    from knowledge_cleaner.dify import DifyKnowledgeClient
 
     client: DifyKnowledgeClient | None = None
     created_id = ""
@@ -4341,7 +4721,9 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                 return False
             now_hour = datetime.now(ZoneInfo("Asia/Shanghai")).hour
             if not (
-                settings.dify_publish_window_start_hour <= now_hour < settings.dify_publish_window_end_hour
+                settings.dify_publish_window_start_hour
+                <= now_hour
+                < settings.dify_publish_window_end_hour
             ):
                 raise self.retry(countdown=900, max_retries=None)
             # Only a pending shard may be claimed.  A second queued delivery
@@ -4423,35 +4805,42 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                 batch_id=shard.file.batch_id,
                 request_fingerprint=shard.content_sha256,
                 provider_marker=marker,
+                **acceptance_run_snapshot(session, shard.file.batch_id),
             )
-            response = send_admitted_operation(
-                session,
-                operation,
-                daily_limit=Decimal("0"),
-                sender=lambda: client.create_document(
-                    remote_name,
-                    shard.markdown,
-                    doc_form=str(chunking.get("doc_form") or "hierarchical_model"),
-                    process_mode=str(chunking.get("process_mode") or "hierarchical"),
-                    parent_mode=str(chunking.get("parent_mode") or "paragraph"),
-                    parent_separator=chunking.get("parent_separator", "<<<DIFY_PARENT>>>"),
-                    parent_max_tokens=int(
-                        chunking.get("parent_max_tokens") or settings.dify_parent_max_tokens
+            adopted_id = adopt_dify_operation(session, operation, client)
+            if adopted_id:
+                response = (adopted_id, "")
+            else:
+                response = send_admitted_operation(
+                    session,
+                    operation,
+                    daily_limit=Decimal("0"),
+                    sender=lambda: client.create_document(
+                        remote_name,
+                        shard.markdown,
+                        doc_form=str(chunking.get("doc_form") or "hierarchical_model"),
+                        process_mode=str(chunking.get("process_mode") or "hierarchical"),
+                        parent_mode=str(chunking.get("parent_mode") or "paragraph"),
+                        parent_separator=chunking.get("parent_separator", "<<<DIFY_PARENT>>>"),
+                        parent_max_tokens=int(
+                            chunking.get("parent_max_tokens") or settings.dify_parent_max_tokens
+                        ),
+                        child_separator=chunking.get("child_separator", "<<<DIFY_CHILD>>>"),
+                        child_max_tokens=int(chunking.get("child_max_tokens") or 800),
+                        parent_chunk_overlap=int(chunking.get("parent_chunk_overlap") or 0),
+                        child_chunk_overlap=int(chunking.get("child_chunk_overlap") or 0),
                     ),
-                    child_separator=chunking.get("child_separator", "<<<DIFY_CHILD>>>"),
-                    child_max_tokens=int(chunking.get("child_max_tokens") or 800),
-                    parent_chunk_overlap=int(chunking.get("parent_chunk_overlap") or 0),
-                    child_chunk_overlap=int(chunking.get("child_chunk_overlap") or 0),
-                ),
-            )
+                    on_success=lambda result: _provider_operation_success(
+                        operation, result, result[0] if isinstance(result, tuple) else None
+                    ),
+                    on_error=lambda exc: _operation_response_lost(operation, exc),
+                )
             if response is None:
                 if operation.state != "succeeded" or not operation.provider_resource_id:
                     raise RuntimeError("Dify分片创建操作已被占用且未完成，禁止重复创建")
                 document_id, dify_batch_id = operation.provider_resource_id, ""
             else:
                 document_id, dify_batch_id = response
-                mark_succeeded(session, operation, provider_resource_id=document_id)
-                session.commit()
             created_id = document_id
             # Keep the previous published ID authoritative until the new
             # document is fully verified.  The pending ID and replacement
@@ -4506,6 +4895,7 @@ def publish_dify_shard(self, shard_id: str) -> bool:
             shard.remote_child_count = int(structure["child_count"])
             shard.status = "succeeded"
             shard.last_error = ""
+            mark_business_applied(session, operation)
             for document in shard.documents:
                 # A model task publishes one remote document per shard.  Keep
                 # the local item projection in sync with the actual Dify

@@ -82,16 +82,26 @@ def upgrade() -> None:
         sa.Column("reconciliation_evidence_sha256", sa.String(length=64), nullable=True),
     )
     if bind.dialect.name == "sqlite":
-        op.create_index("uq_cleaning_operation_key", "cleaning_operation", ["operation_key"], unique=True)
-        op.create_index("uq_cleaning_operation_token", "cleaning_operation", ["operation_token"], unique=True)
+        op.create_index(
+            "uq_cleaning_operation_key", "cleaning_operation", ["operation_key"], unique=True
+        )
+        op.create_index(
+            "uq_cleaning_operation_token", "cleaning_operation", ["operation_token"], unique=True
+        )
     else:
-        op.create_unique_constraint("uq_cleaning_operation_key", "cleaning_operation", ["operation_key"])
-        op.create_unique_constraint("uq_cleaning_operation_token", "cleaning_operation", ["operation_token"])
+        op.create_unique_constraint(
+            "uq_cleaning_operation_key", "cleaning_operation", ["operation_key"]
+        )
+        op.create_unique_constraint(
+            "uq_cleaning_operation_token", "cleaning_operation", ["operation_token"]
+        )
     op.create_index("ix_cleaning_operation_owner", "cleaning_operation", ["owner_type", "owner_id"])
     op.create_index("ix_cleaning_operation_batch", "cleaning_operation", ["batch_id"])
     op.create_index("ix_cleaning_operation_state", "cleaning_operation", ["state"])
     op.create_index("ix_cleaning_operation_admission_day", "cleaning_operation", ["admission_day"])
-    op.create_index("ix_cleaning_operation_acceptance_run", "cleaning_operation", ["acceptance_run_id"])
+    op.create_index(
+        "ix_cleaning_operation_acceptance_run", "cleaning_operation", ["acceptance_run_id"]
+    )
 
     guards: list[tuple[str, str, str, str | None, str]] = []
     guards.extend(

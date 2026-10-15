@@ -162,11 +162,15 @@ class DifyClient:
     def list_conversations(self, user: str, limit: int = 20) -> list[dict[str, Any]]:
         params = {"user": user, "limit": limit, "sort_by": "-updated_at"}
         with httpx.Client(timeout=self.timeout) as client:
-            response = client.get(f"{self.base_url}/conversations", headers=self.headers, params=params)
+            response = client.get(
+                f"{self.base_url}/conversations", headers=self.headers, params=params
+            )
             self._raise_for_status(response)
             return response.json().get("data", [])
 
-    def get_messages(self, conversation_id: str, user: str, limit: int = 100) -> list[dict[str, Any]]:
+    def get_messages(
+        self, conversation_id: str, user: str, limit: int = 100
+    ) -> list[dict[str, Any]]:
         params = {"conversation_id": conversation_id, "user": user, "limit": limit}
         with httpx.Client(timeout=self.timeout) as client:
             response = client.get(f"{self.base_url}/messages", headers=self.headers, params=params)

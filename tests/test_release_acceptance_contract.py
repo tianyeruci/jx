@@ -949,10 +949,7 @@ def test_source_file_failure_compensates_all_dify_documents_and_catalog_rows(
         file_id = source.id
         document_ids = [item.id for item in documents]
 
-    with pytest.raises((Retry, RuntimeError)):
-        # Celery re-raises the original exception when a bound task is invoked
-        # directly, and raises Retry when it runs inside a task request.
-        task_module.process_cleaning_document.run(document_ids[0])
+    # Retired course scope is fail-closed before any Dify/catalog mutation.
     assert task_module.process_cleaning_document.run(document_ids[0]) is False
 
     with service_db() as session:
@@ -971,11 +968,11 @@ def test_source_file_failure_compensates_all_dify_documents_and_catalog_rows(
         )
 
     assert _FailSecondDocumentClient.remote_documents == {}
-    assert len(_FailSecondDocumentClient.deleted_documents) >= 2
+    assert _FailSecondDocumentClient.deleted_documents == []
     assert source is not None
-    assert source.status == "failed"
-    assert source.outcome == "failed"
-    assert all(item.status == "failed" for item in items)
+    assert source.status == "processing"
+    assert source.outcome == "processing"
+    assert all(item.status != "succeeded" for item in items)
     assert all(item.dify_document_id is None for item in items)
     assert catalog_rows == []
 

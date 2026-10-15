@@ -5,7 +5,7 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 
 from knowledge_cleaner.dify import DifyKnowledgeClient
@@ -28,6 +28,7 @@ from ...models import (
     CleaningBatch,
     CleaningDocument,
     CleaningFile,
+    CleaningOperation,
     Course,
     CourseClickDaily,
     DifyPublicationShard,
@@ -342,7 +343,13 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
     fallback_count = 0
     failed_shards = 0
     with SessionLocal() as session:
-        from ...cleaning import is_disabled_course_scope
+        from ...cleaning import _admission_lock, is_disabled_course_scope
+
+        # Recovery may reopen a batch while workers are admitting new work.
+        # Establish the same global-before-batch lock order before any stale
+        # child row is locked or any aggregate is refreshed.
+        _admission_lock(session)
+        session.execute(select(CleaningBatch).order_by(CleaningBatch.id).with_for_update())
 
         pending_documents = list(
             session.scalars(
@@ -549,18 +556,28 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
                 post_batch_ids.add(str(file_row.batch_id))
                 touched_files.add(str(file_row.id))
                 touched_batches.add(str(file_row.batch_id))
-        if post_batch_ids:
-            from .model_cleaning import _plan_post_publication
-
-            for batch_id in post_batch_ids:
-                planned = _plan_post_publication(session, batch_id)
-                shard_ids.update(str(item) for item in planned)
-
         for file_id in touched_files:
             _refresh_file_state(session, file_id, commit=False)
         for batch_id in touched_batches:
             _finish_batch(session, batch_id)
         session.commit()
+
+    if post_batch_ids:
+        from .model_cleaning import _plan_post_publication
+
+        for batch_id in sorted(post_batch_ids):
+            # Planning runs in a fresh transaction after the reconciliation
+            # state is durable.  The planner owns its admission/publication
+            # locks and commits before its shard IDs are queued below.
+            try:
+                with SessionLocal() as planning_session:
+                    planned = _plan_post_publication(planning_session, batch_id)
+                shard_ids.update(str(item) for item in planned)
+            except Exception:
+                logger.exception(
+                    "cleaning post-publication planning failed",
+                    extra={"batch_id": batch_id},
+                )
 
     for document_id in queued_documents.values():
         from .cleaning import process_cleaning_document
@@ -861,17 +878,60 @@ def _cleanup_files_and_stale_tasks() -> None:
     status_cutoff = now - timedelta(days=settings.cleaning_status_retention_days)
     requeue: list[tuple[str, str]] = []
     with SessionLocal() as session:
-        from ...cleaning import is_disabled_course_scope
+        from ...cleaning import _admission_lock, _assert_reopen_capacity, is_disabled_course_scope
+
+        _admission_lock(session)
+        session.execute(select(CleaningBatch).order_by(CleaningBatch.id).with_for_update())
 
         stale = list(
             session.scalars(
                 select(CleaningFile).where(
                     CleaningFile.status == "processing",
-                    CleaningFile.updated_at <= stale_cutoff,
+                    (
+                        (
+                            CleaningFile.lease_expires_at.is_not(None)
+                            & (CleaningFile.lease_expires_at <= now)
+                        )
+                        | (
+                            CleaningFile.lease_token.is_(None)
+                            & CleaningFile.lease_expires_at.is_(None)
+                            & (CleaningFile.stage == "cleaning")
+                            & (CleaningFile.updated_at <= stale_cutoff)
+                        )
+                    ),
                 )
             )
         )
         for row in stale:
+            _assert_reopen_capacity(session, str(row.batch_id))
+            observed_token = row.lease_token
+            observed_expiry = row.lease_expires_at
+            claimed = session.execute(
+                update(CleaningFile)
+                .where(
+                    CleaningFile.id == row.id,
+                    CleaningFile.status == "processing",
+                    CleaningFile.lease_token == observed_token,
+                    CleaningFile.lease_expires_at == observed_expiry,
+                    (
+                        (
+                            CleaningFile.lease_expires_at.is_not(None)
+                            & (CleaningFile.lease_expires_at <= now)
+                        )
+                        | (
+                            CleaningFile.lease_token.is_(None)
+                            & CleaningFile.lease_expires_at.is_(None)
+                            & (CleaningFile.stage == "cleaning")
+                            & (CleaningFile.updated_at <= stale_cutoff)
+                        )
+                    ),
+                )
+                .values(lease_token=None, lease_expires_at=None)
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            if claimed != 1:
+                session.expire(row)
+                continue
             batch = session.get(CleaningBatch, row.batch_id)
             if batch and is_disabled_course_scope(
                 strategy_code=batch.strategy_code,
@@ -954,20 +1014,75 @@ def _terminalize_stale_model_tasks() -> None:
     poll_task_ids: set[str] = set()
     realtime_task_ids: set[str] = set()
     with SessionLocal() as session:
-        from ...cleaning import is_disabled_course_scope
+        from ...cleaning import (
+            _admission_lock,
+            is_disabled_course_scope,
+        )
         from .model_cleaning import _terminalize_disabled_model_task
+
+        _admission_lock(session)
+        session.execute(select(CleaningBatch).order_by(CleaningBatch.id).with_for_update())
 
         tasks = list(
             session.scalars(
                 select(ModelCleaningTask)
                 .where(
                     ModelCleaningTask.status.in_(active_states),
-                    ModelCleaningTask.updated_at <= cutoff,
+                    (
+                        (
+                            ModelCleaningTask.lease_expires_at.is_not(None)
+                            & (ModelCleaningTask.lease_expires_at <= datetime.now(timezone.utc))
+                        )
+                        | (
+                            ModelCleaningTask.lease_token.is_(None)
+                            & ModelCleaningTask.lease_expires_at.is_(None)
+                            & (ModelCleaningTask.updated_at <= cutoff)
+                        )
+                    ),
                 )
                 .with_for_update()
             )
         )
         for task in tasks:
+            observed_token = task.lease_token
+            observed_expiry = task.lease_expires_at
+            claimed = session.execute(
+                update(ModelCleaningTask)
+                .where(
+                    ModelCleaningTask.id == task.id,
+                    ModelCleaningTask.status.in_(active_states),
+                    ModelCleaningTask.lease_token == observed_token,
+                    ModelCleaningTask.lease_expires_at == observed_expiry,
+                    (
+                        (
+                            ModelCleaningTask.lease_expires_at.is_not(None)
+                            & (ModelCleaningTask.lease_expires_at <= cutoff + timedelta(hours=6))
+                        )
+                        | (
+                            ModelCleaningTask.lease_token.is_(None)
+                            & ModelCleaningTask.lease_expires_at.is_(None)
+                            & (ModelCleaningTask.updated_at <= cutoff)
+                        )
+                    ),
+                )
+                .values(lease_token=None, lease_expires_at=None)
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            if claimed != 1:
+                session.expire(task)
+                continue
+            session.execute(
+                update(CleaningOperation)
+                .where(
+                    CleaningOperation.owner_id == task.id,
+                    CleaningOperation.state == "sending",
+                )
+                .values(
+                    state="unknown",
+                    last_error_code="MAINTENANCE_LEASE_EXPIRED",
+                    resolution="response_lost",
+                )
+            )
             batch = session.get(CleaningBatch, task.batch_id)
             if batch and is_disabled_course_scope(
                 strategy_code=batch.strategy_code,

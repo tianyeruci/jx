@@ -171,6 +171,20 @@ class Cache:
 
                 renewal_thread = threading.Thread(target=renew, daemon=True)
                 renewal_thread.start()
+            elif acquired and use_memory:
+                # Keep the development/test fallback's ownership semantics
+                # aligned with Redis for streams longer than the initial TTL.
+                def renew_memory() -> None:
+                    interval = max(1.0, ttl / 3)
+                    while not renewal_stop.wait(interval):
+                        with self._memory_lock:
+                            current = self._memory.get(key)
+                            if not current or current[1] != token:
+                                return
+                            self._memory[key] = (time.time() + ttl, token)
+
+                renewal_thread = threading.Thread(target=renew_memory, daemon=True)
+                renewal_thread.start()
             yield LockState(acquired=acquired, available=available)
         finally:
             renewal_stop.set()

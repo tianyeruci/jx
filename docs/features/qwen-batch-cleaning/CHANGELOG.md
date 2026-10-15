@@ -1011,3 +1011,119 @@ This is a semantic change log, not a copy of Git diff.
   - `测试111.md`
   - `测试2.md`
   - `测试66.md`
+
+## 2026-10-15T12:10:40+08:00 — 逐次operation预算、精确恢复、Batch usage结算、独立Provider回调、数据库租约和admission/reopen容量边界已落地；run服务端私有快照与runner恢复一致，未部署/未付费调用。
+
+- **Purpose:** 逐次operation预算、精确恢复、Batch usage结算、独立Provider回调、数据库租约和admission/reopen容量边界已落地；run服务端私有快照与runner恢复一致，未部署/未付费调用。
+- **Affected modules:**
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `tests/test_model_cleaning_workflow.py`
+
+## 2026-10-15T12:12:00+08:00 — 全部受影响Feature文档已按最终格式与相同修复语义同步；局部离线证据不作为已部署或PostgreSQL并发通过。
+
+- **Purpose:** 全部受影响Feature文档已按最终格式与相同修复语义同步；局部离线证据不作为已部署或PostgreSQL并发通过。
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/config.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `tests/test_model_cleaning_workflow.py`
+
+## 2026-10-15T13:02:03+08:00 — Close exact operation recovery, full Batch artifact and JSONL accounting, immutable server run and price snapshots, ordered lock transactions, stopped SSE and protected reset behavior; retain YS-only no-paid-call validation boundary.
+
+- **Purpose:** Close exact operation recovery, full Batch artifact and JSONL accounting, immutable server run and price snapshots, ordered lock transactions, stopped SSE and protected reset behavior; retain YS-only no-paid-call validation boundary.
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/config.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `tests/test_model_cleaning_workflow.py`
+  - `tests/test_release_acceptance_contract.py`
+
+## 2026-10-15T13:29:21+08:00 — Close documentation cycle after all shared-feature summaries are synchronized.
+
+- **Purpose:** Close documentation cycle after all shared-feature summaries are synchronized.
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/config.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `tests/test_model_cleaning_workflow.py`
+  - `tests/test_release_acceptance_contract.py`
+
+## 2026-10-15T13:43:18+08:00 — Require exact phase markers and canonical typed Batch manifests with atomic authorization; retain recovery IDs while reusing terminal Provider status; verify the concentrated regression set without changing public contracts.
+
+- **Purpose:** Require exact phase markers and canonical typed Batch manifests with atomic authorization; retain recovery IDs while reusing terminal Provider status; verify the concentrated regression set without changing public contracts.
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/config.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `tests/test_model_cleaning_workflow.py`
+  - `tests/test_release_acceptance_contract.py`
+
+## 2026-10-15T13:46:58+08:00 — Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.
+
+- **Purpose:** Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/config.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `tests/test_model_cleaning_workflow.py`
+  - `tests/test_release_acceptance_contract.py`

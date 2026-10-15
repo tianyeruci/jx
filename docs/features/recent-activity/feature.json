@@ -50,9 +50,9 @@
         "AC-004"
       ],
       "optional": false,
-      "updated_at": "2026-08-30T15:33:20+08:00",
-      "last_change_summary": "共享清理生命周期在取消异常时保留精确远端引用并可由 maintenance 重建；recent_activity 业务语义未改变。",
-      "last_changed_at": "2026-08-21T03:37:42+08:00"
+      "updated_at": "2026-10-15T13:53:54+08:00",
+      "last_change_summary": "Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.",
+      "last_changed_at": "2026-10-15T13:46:51+08:00"
     },
     {
       "id": "cleaning-publication",
@@ -67,9 +67,9 @@
         "AC-004"
       ],
       "optional": false,
-      "updated_at": "2026-08-31T14:36:58+08:00",
-      "last_change_summary": "共享清理生命周期在取消异常时保留精确远端引用并可由 maintenance 重建；recent_activity 业务语义未改变。",
-      "last_changed_at": "2026-08-21T03:37:42+08:00"
+      "updated_at": "2026-10-15T13:53:54+08:00",
+      "last_change_summary": "Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.",
+      "last_changed_at": "2026-10-15T13:46:51+08:00"
     },
     {
       "id": "activity-chatflow",
@@ -117,18 +117,13 @@
     }
   ],
   "documentation": {
-    "status": "stale",
-    "last_code_change_at": "2026-08-30T16:04:31+08:00",
-    "last_synced_at": "2026-08-21T03:37:42+08:00",
-    "last_sync_summary": "共享清理生命周期在取消异常时保留精确远端引用并可由 maintenance 重建；recent_activity 业务语义未改变。",
-    "pending_changed_paths": [
-      "ai_management/cleaning.py",
-      "ai_management/workers/tasks/cleaning.py",
-      "dify/商业顾问（当前使用版本）.yml",
-      "knowledge_cleaner/dify.py"
-    ],
-    "changelog_fingerprint": "6e97525135053ca093f512b2ff6efcce46e10dddd53e881c92b0e65388cbd484"
+    "status": "current",
+    "last_code_change_at": "2026-10-15T13:46:47+08:00",
+    "last_synced_at": "2026-10-15T13:46:51+08:00",
+    "last_sync_summary": "Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.",
+    "pending_changed_paths": [],
+    "changelog_fingerprint": "2924d72f9129d65f2258ea137e4ce0781d6b2b26d9260138e8312435057aa67a"
   },
   "created_at": "2026-08-16T15:17:11+08:00",
-  "updated_at": "2026-08-31T14:36:58+08:00"
+  "updated_at": "2026-10-15T13:53:54+08:00"
 }

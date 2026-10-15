@@ -774,3 +774,103 @@ This is a semantic change log, not a copy of Git diff.
 - **Changed paths:**
   - `AI管理服务当前状态与后续测试交接.md`
   - `tests/test_cleaning_release_contract.py`
+
+## 2026-10-15T12:10:23+08:00 — 共享工具流严格校验终态和异常路径并配合ownership擦除锁；UI独立密码后才代持管理token，公式导出与日志脱敏。业务API和案例内容范围不变。
+
+- **Purpose:** 共享工具流严格校验终态和异常路径并配合ownership擦除锁；UI独立密码后才代持管理token，公式导出与日志脱敏。业务API和案例内容范围不变。
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-tests — 案例与路由回归测试`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/api/routers/tools.py`
+  - `tests/test_app_routing.py`
+  - `tests/test_cleaning_release_contract.py`
+
+## 2026-10-15T12:11:52+08:00 — 工具流与认证UI共享路径按canonical Ruff格式同步，严格终态/擦除锁/独立密码修复语义不变。
+
+- **Purpose:** 工具流与认证UI共享路径按canonical Ruff格式同步，严格终态/擦除锁/独立密码修复语义不变。
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`
+  - `tests/test_cleaning_release_contract.py`
+
+## 2026-10-15T13:01:58+08:00 — Close exact operation recovery, full Batch artifact and JSONL accounting, immutable server run and price snapshots, ordered lock transactions, stopped SSE and protected reset behavior; retain YS-only no-paid-call validation boundary.
+
+- **Purpose:** Close exact operation recovery, full Batch artifact and JSONL accounting, immutable server run and price snapshots, ordered lock transactions, stopped SSE and protected reset behavior; retain YS-only no-paid-call validation boundary.
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`
+  - `tests/test_cleaning_release_contract.py`
+
+## 2026-10-15T13:29:17+08:00 — Fail closed on missing stop ownership; emit marker-bound stopped terminals and structured stream errors; redact successful request paths.
+
+- **Purpose:** Fail closed on missing stop ownership; emit marker-bound stopped terminals and structured stream errors; redact successful request paths.
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`
+  - `tests/test_cleaning_release_contract.py`
+
+## 2026-10-15T13:43:14+08:00 — Require exact phase markers and canonical typed Batch manifests with atomic authorization; retain recovery IDs while reusing terminal Provider status; verify the concentrated regression set without changing public contracts.
+
+- **Purpose:** Require exact phase markers and canonical typed Batch manifests with atomic authorization; retain recovery IDs while reusing terminal Provider status; verify the concentrated regression set without changing public contracts.
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`
+  - `tests/test_cleaning_release_contract.py`
+
+## 2026-10-15T13:46:55+08:00 — Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.
+
+- **Purpose:** Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`
+  - `tests/test_cleaning_release_contract.py`

@@ -9,6 +9,7 @@ from ai_management.models import (
     AdminSetting,
     AIStyleSetting,
     BusinessProfile,
+    CleaningOperation,
     Course,
     ExternalDeletionTask,
     SystemEventLog,
@@ -113,9 +114,7 @@ def test_quick_reset_plans_exact_targets_and_restores_empty_defaults(service_db,
     assert safe_plan["dify_document_counts"] == {"general": 1, "course": 1}
     assert safe_plan["redis_key_count"] == 4
     private_payload = json.loads(plan_path.read_text(encoding="utf-8"))
-    assert private_payload["basis"]["dify_documents"]["general"] == [
-        "document_general_001"
-    ]
+    assert private_payload["basis"]["dify_documents"]["general"] == ["document_general_001"]
 
     result = execute_plan(
         private_plan=plan_path,
@@ -187,4 +186,72 @@ def test_quick_reset_requires_exact_confirmation(service_db, tmp_path):
             session_factory=service_db,
             redis_client=FakeRedis(set()),
             dify_clients={},
+        )
+
+
+def test_quick_reset_rejects_nonempty_operation_journal_before_external_delete(
+    service_db, tmp_path
+):
+    clients = {
+        "general": FakeDifyClient("general", []),
+        "course": FakeDifyClient("course", []),
+    }
+    plan_path = tmp_path / "nonempty-plan.json"
+    create_plan(
+        private_plan=plan_path,
+        safe_output=tmp_path / "plan-safe.json",
+        session_factory=service_db,
+        redis_client=FakeRedis(set()),
+        dify_clients=clients,
+    )
+    with service_db() as session:
+        session.add(
+            CleaningOperation(
+                operation_key="j" * 64,
+                operation_token="journal-token",
+                kind="bailian_realtime_call",
+                provider="bailian",
+                owner_type="model_task",
+                owner_id="task-journal",
+                request_fingerprint="f" * 64,
+            )
+        )
+        session.commit()
+    with pytest.raises(RuntimeError, match="journal is not empty"):
+        execute_plan(
+            private_plan=plan_path,
+            private_journal=tmp_path / "journal.json",
+            safe_output=tmp_path / "result.json",
+            confirmation=CONFIRMATION,
+            session_factory=service_db,
+            redis_client=FakeRedis(set()),
+            dify_clients=clients,
+        )
+
+
+def test_quick_reset_rejects_legacy_plan_without_journal_count(service_db, tmp_path):
+    basis = {"database_counts": {"admin_setting": 0}}
+    plan = {
+        "schema_version": 1,
+        "kind": "jx_quick_test_environment_reset",
+        "basis": basis,
+        "basis_sha256": __import__("hashlib")
+        .sha256(json.dumps(basis, sort_keys=True, separators=(",", ":")).encode())
+        .hexdigest(),
+    }
+    plan_path = tmp_path / "legacy-plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    clients = {
+        "general": FakeDifyClient("general", []),
+        "course": FakeDifyClient("course", []),
+    }
+    with pytest.raises(RuntimeError, match="journal count"):
+        execute_plan(
+            private_plan=plan_path,
+            private_journal=tmp_path / "journal.json",
+            safe_output=tmp_path / "result.json",
+            confirmation=CONFIRMATION,
+            session_factory=service_db,
+            redis_client=FakeRedis(set()),
+            dify_clients=clients,
         )

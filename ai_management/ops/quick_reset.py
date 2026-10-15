@@ -36,6 +36,7 @@ EXPECTED_TABLES = {
     "cleaning_batch",
     "cleaning_document",
     "cleaning_file",
+    "cleaning_operation",
     "course",
     "course_collection",
     "course_collection_member",
@@ -50,6 +51,11 @@ EXPECTED_TABLES = {
     "tool_conversation",
     "tool_message",
 }
+
+# The operation journal is an audit/financial ledger.  It is part of the
+# schema contract and must be empty before a quick reset, but is never a
+# resettable target itself.
+RESETTABLE_TABLES = EXPECTED_TABLES - {"cleaning_operation"}
 
 REDIS_PATTERNS = (
     "ai:*",
@@ -215,9 +221,7 @@ def create_plan(
     safe = {
         "schema_version": PLAN_SCHEMA_VERSION,
         "database_counts": database_counts,
-        "dify_document_counts": {
-            code: len(values) for code, values in documents.items()
-        },
+        "dify_document_counts": {code: len(values) for code, values in documents.items()},
         "redis_key_count": len(redis_keys),
         "basis_sha256": plan["basis_sha256"],
     }
@@ -227,10 +231,7 @@ def create_plan(
 
 def _load_plan(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if (
-        payload.get("schema_version") != PLAN_SCHEMA_VERSION
-        or payload.get("kind") != PLAN_KIND
-    ):
+    if payload.get("schema_version") != PLAN_SCHEMA_VERSION or payload.get("kind") != PLAN_KIND:
         raise RuntimeError("reset requires a quick-test environment plan")
     basis = payload.get("basis")
     if not isinstance(basis, dict):
@@ -286,11 +287,21 @@ def _delete_dify_documents(
 def _clear_database(session_factory: sessionmaker[Session]) -> dict[str, int]:
     with session_factory() as session:
         _table_counts(session)
+        journal = Base.metadata.tables["cleaning_operation"]
+        journal_count = int(session.scalar(select(func.count()).select_from(journal)) or 0)
+        if journal_count:
+            raise RuntimeError("cleaning operation journal must be empty before reset")
         for table in reversed(Base.metadata.sorted_tables):
-            session.execute(table.delete())
+            if table.name in RESETTABLE_TABLES:
+                session.execute(table.delete())
         session.commit()
         ensure_style_settings(session)
-        if int(session.scalar(select(func.count()).select_from(Base.metadata.tables["ai_style_setting"])) or 0) != len(STYLE_DEFAULTS):
+        if int(
+            session.scalar(
+                select(func.count()).select_from(Base.metadata.tables["ai_style_setting"])
+            )
+            or 0
+        ) != len(STYLE_DEFAULTS):
             raise RuntimeError("default AI style settings were not restored")
         return _table_counts(session)
 
@@ -313,6 +324,19 @@ def execute_plan(
     redis_client = redis_client or _redis_client()
     dify_clients = dify_clients or _dataset_clients()
     try:
+        # Re-check the immutable audit ledger immediately before *any*
+        # external deletion or resettable database mutation.  The plan must
+        # explicitly contain its count so pre-ledger plans fail closed.
+        basis = plan["basis"]
+        counts = basis.get("database_counts")
+        if not isinstance(counts, dict) or "cleaning_operation" not in counts:
+            raise RuntimeError("reset plan is missing cleaning operation journal count")
+        if int(counts.get("cleaning_operation") or 0) != 0:
+            raise RuntimeError("reset plan contains a non-empty cleaning operation journal")
+        with session_factory() as session:
+            current_counts = _table_counts(session)
+            if current_counts["cleaning_operation"] != 0:
+                raise RuntimeError("cleaning operation journal is not empty")
         _assert_plan_current(
             plan,
             session_factory=session_factory,

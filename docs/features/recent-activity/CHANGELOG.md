@@ -3353,3 +3353,87 @@ This is a semantic change log, not a copy of Git diff.
 - **Changed paths:**
   - `ai_management/cleaning.py`
   - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-10-15T12:10:20+08:00 — 活动共享清洗入口继承operation marker与账本、租约fence和容量边界，保留活动业务Schema；课程历史写入熔断，尚未部署。
+
+- **Purpose:** 活动共享清洗入口继承operation marker与账本、租约fence和容量边界，保留活动业务Schema；课程历史写入熔断，尚未部署。
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-10-15T12:11:49+08:00 — 共享清洗源码按canonical Ruff格式同步，活动Schema未变，lease/operation/容量修复保持一致。
+
+- **Purpose:** 共享清洗源码按canonical Ruff格式同步，活动Schema未变，lease/operation/容量修复保持一致。
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-10-15T13:01:54+08:00 — Close exact operation recovery, full Batch artifact and JSONL accounting, immutable server run and price snapshots, ordered lock transactions, stopped SSE and protected reset behavior; retain YS-only no-paid-call validation boundary.
+
+- **Purpose:** Close exact operation recovery, full Batch artifact and JSONL accounting, immutable server run and price snapshots, ordered lock transactions, stopped SSE and protected reset behavior; retain YS-only no-paid-call validation boundary.
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-10-15T13:29:13+08:00 — Synchronize source-body preservation, fenced worker recovery, batch-active capacity and exact operation-result handling on shared cleaning paths.
+
+- **Purpose:** Synchronize source-body preservation, fenced worker recovery, batch-active capacity and exact operation-result handling on shared cleaning paths.
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-10-15T13:43:10+08:00 — Require exact phase markers and canonical typed Batch manifests with atomic authorization; retain recovery IDs while reusing terminal Provider status; verify the concentrated regression set without changing public contracts.
+
+- **Purpose:** Require exact phase markers and canonical typed Batch manifests with atomic authorization; retain recovery IDs while reusing terminal Provider status; verify the concentrated regression set without changing public contracts.
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-10-15T13:46:51+08:00 — Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.
+
+- **Purpose:** Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`

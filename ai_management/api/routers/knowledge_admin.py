@@ -17,6 +17,7 @@ from knowledge_cleaner.dify import DifyKnowledgeClient
 from ...cache import cache
 from ...cleaning import (
     STRATEGY_REGISTRY,
+    _assert_reopen_capacity,
     _reject_disabled_course_write,
     cleaning_batch_cache_key,
     create_cleaning_batch,
@@ -304,6 +305,8 @@ async def upload_batch(
     upload_mode: str = Form(default="cleaned"),
     strategy_code: str = Form(default="standard_document"),
     common_metadata: str = Form(default="{}"),
+    acceptance_run_id: str | None = Form(default=None),
+    acceptance_run_fingerprint: str | None = Form(default=None),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     _dataset_id(kb_code)
@@ -312,6 +315,8 @@ async def upload_batch(
         knowledge_base_code=kb_code,
         upload_mode=upload_mode,
         common_metadata=common_metadata,
+        acceptance_run_id=acceptance_run_id,
+        acceptance_run_fingerprint=acceptance_run_fingerprint,
         files=files,
         session=session,
     )
@@ -526,6 +531,7 @@ def approve_model_task(
     candidate_fingerprint: str = Form(...),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
+    _assert_reopen_capacity(session, batch_id)
     _dataset_id(kb_code)
     batch = session.get(CleaningBatch, batch_id)
     if batch is not None:
@@ -629,6 +635,7 @@ def retry_model_contract_item_route(
     item_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
+    _assert_reopen_capacity(session, batch_id)
     _dataset_id(kb_code)
     batch = session.get(CleaningBatch, batch_id)
     if batch is None or batch.knowledge_base_code != kb_code:
@@ -835,6 +842,7 @@ def retry_publication_shard(
     shard_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
+    _assert_reopen_capacity(session, batch_id)
     _dataset_id(kb_code)
     shard = session.scalar(
         select(DifyPublicationShard)
@@ -875,6 +883,7 @@ def replace_publication_shard(
     shard_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
+    _assert_reopen_capacity(session, batch_id)
     _dataset_id(kb_code)
     shard = session.scalar(
         select(DifyPublicationShard)
@@ -941,6 +950,10 @@ async def import_catalog_review_workbook(
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     _dataset_id(kb_code)
+    _reject_disabled_course_write(
+        strategy_code="course_route_catalog",
+        knowledge_base_code=kb_code,
+    )
     from ...catalog_review import import_catalog_review
 
     content = await _read_upload_bounded(

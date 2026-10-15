@@ -118,9 +118,7 @@ def test_tool_create_is_blocked_by_user_ownership_gate(service_db):
             assert error.value.code == "CONFLICT"
 
 
-def test_tool_create_rejects_type_format_change_after_integrity_recovery(
-    service_db, monkeypatch
-):
+def test_tool_create_rejects_type_format_change_after_integrity_recovery(service_db, monkeypatch):
     from sqlalchemy.exc import IntegrityError
 
     with service_db() as session:
@@ -324,6 +322,38 @@ def test_workflow_failed_terminal_is_structured_error_and_cleans_task_cache():
     assert cache.get_json("ai:tool-task:workflow-failed") is None
 
 
+def test_workflow_finished_stopped_with_exact_stop_marker_emits_one_terminal():
+    from ai_management.api.routers.tools import _workflow_stream
+    from ai_management.cache import cache
+
+    class FakeDifyClient:
+        def stream_workflow(self, **_kwargs):
+            yield {
+                "event": "workflow_finished",
+                "task_id": "workflow-finished-stopped",
+                "data": {"status": "stopped", "outputs": {}},
+            }
+
+    cache.set_json(
+        "ai:tool-task-stopped:workflow-finished-stopped:anonymous",
+        {"confirmed": True},
+        ttl=600,
+    )
+    body = b"".join(
+        _workflow_stream(
+            client=FakeDifyClient(),
+            inputs={},
+            anonymous_user="anonymous",
+            request_id="request-workflow-finished-stopped",
+            entry="writing_advisor",
+        )
+    ).decode()
+
+    assert body.count("event: message_end") == 1
+    assert '"status": "stopped"' in body
+    assert "event: error" not in body
+
+
 def test_workflow_eof_without_terminal_is_structured_error_and_cleans_task_cache():
     from ai_management.api.routers.tools import _workflow_stream
     from ai_management.cache import cache
@@ -350,3 +380,41 @@ def test_workflow_eof_without_terminal_is_structured_error_and_cleans_task_cache
     assert "event: error" in body
     assert "message_end" not in body
     assert cache.get_json("ai:tool-task:workflow-eof") is None
+
+
+def test_tool_stop_without_owned_mapping_makes_zero_external_calls(monkeypatch):
+    from ai_management.api.routers import tools
+    from ai_management.cache import cache
+
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *_args):
+            calls.append("construct")
+
+    monkeypatch.setattr(tools, "DifyAppClient", FakeClient)
+    cache.delete("ai:tool-task:unknown-stop")
+    with pytest.raises(Exception) as caught:
+        tools.stop_tool("unknown-stop", "user-unknown")
+    assert getattr(caught.value, "status_code", None) == 404
+    assert calls == []
+
+
+def test_tool_workflow_generic_exception_is_sanitized():
+    from ai_management.api.routers.tools import _workflow_stream
+
+    class FakeClient:
+        def stream_workflow(self, **_kwargs):
+            raise RuntimeError("secret-provider-payload")
+
+    body = b"".join(
+        _workflow_stream(
+            client=FakeClient(),
+            inputs={},
+            anonymous_user="anonymous",
+            request_id="generic-error",
+            entry="writing_advisor",
+        )
+    ).decode()
+    assert "DIFY_UNAVAILABLE" in body
+    assert "secret-provider-payload" not in body
