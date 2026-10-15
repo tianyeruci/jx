@@ -84,7 +84,7 @@ def test_manifest_precedes_first_http_and_resumes_identity(setup_runner):
     first = json.loads(manifest.read_text(encoding="utf-8"))
     assert first["schema_version"] == 4
     assert first["run_id"] and first["run_fingerprint"]
-    assert client.calls and client.calls[0][0] == "GET"
+    assert client.calls == []
     runner.close()
     resumed = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
     assert resumed.report["run_id"] == first["run_id"]
@@ -197,3 +197,16 @@ def test_disabled_course_dataset_skips_direction_endpoint(setup_runner):
     assert not any(path.endswith("catalog-directions") for _, path, _ in client.calls)
     assert runner._initial_direction_codes == set()
     runner.close()
+
+
+def test_new_acceptance_case_set_excludes_retired_course_scope():
+    specs = runner_module._acceptance_case_specs()
+    assert specs
+    assert all(
+        not runner_module.is_disabled_course_scope(
+            strategy_code=spec.get("strategy"), knowledge_base_code=spec.get("kb")
+        )
+        for spec in specs.values()
+    )
+    assert "course_route_catalog_synthetic" not in specs
+    assert "consult_safe_docx" in specs

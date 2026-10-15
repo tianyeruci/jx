@@ -20,7 +20,11 @@ from docx import Document
 from openpyxl import Workbook, load_workbook
 
 from ai_management.acceptance_budget import AcceptanceBudget
-from ai_management.cleaning import dify_activity_document_name, dify_document_name
+from ai_management.cleaning import (
+    dify_activity_document_name,
+    dify_document_name,
+    is_disabled_course_scope,
+)
 from ai_management.config import get_settings
 from knowledge_cleaner.dify import DifyKnowledgeClient
 
@@ -1037,7 +1041,11 @@ class AcceptanceRunner:
         self._write_manifest()
 
     def _direction_codes(self) -> set[str]:
-        if not self._course_dataset_enabled():
+        # The course-derived cleaning scope is retired by ADR-038.  Keep this
+        # runner general-only and avoid probing the disabled endpoint.
+        if is_disabled_course_scope(
+            strategy_code="course_route_catalog", knowledge_base_code="course"
+        ):
             return set()
         response = self.client.get("/internal/v1/admin/knowledge-bases/course/catalog-directions")
         if response.status_code != 200:
@@ -1050,9 +1058,9 @@ class AcceptanceRunner:
         }
 
     def _course_dataset_enabled(self) -> bool:
-        return bool(
-            self.settings.dify_course_dataset_id
-            and getattr(self.settings, "course_catalog_auto_publish", True)
+        """Compatibility predicate for callers; the retired scope is fixed off."""
+        return not is_disabled_course_scope(
+            strategy_code="course_route_catalog", knowledge_base_code="course"
         )
 
     def _upload(
@@ -1792,9 +1800,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
-    args = build_parser().parse_args()
-    generated = _generate_consultation_docx(args.input_root)
+def _acceptance_case_specs() -> dict[str, dict[str, Any]]:
+    """Return only cases that belong to the currently enabled acceptance scope."""
     specs = {
         **CASE_SPECS,
         "consult_safe_docx": {
@@ -1810,14 +1817,22 @@ def main() -> int:
             "allow_review": True,
             "forbidden": ["林晓", "13800138000", "linxiao@example.com"],
         },
-        "course_route_catalog_synthetic": {
-            "strategy": "course_route_catalog",
-            "kb": "course",
-            "expected_items": 3,
-            "catalog_review": True,
-            "forbidden": [],
-        },
+        # course_route_catalog is permanently disabled and must never enter a
+        # new acceptance run, even when a deployment still has old settings.
     }
+    return {
+        case_id: spec
+        for case_id, spec in specs.items()
+        if not is_disabled_course_scope(
+            strategy_code=spec.get("strategy"), knowledge_base_code=spec.get("kb")
+        )
+    }
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    generated = _generate_consultation_docx(args.input_root)
+    specs = _acceptance_case_specs()
     paths = {
         case_id: _single_input(args.input_root, case_id)
         for case_id in CASE_SPECS
