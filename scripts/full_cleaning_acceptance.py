@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 from collections import Counter
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from docx import Document
@@ -707,42 +709,170 @@ def _parse_sse(
     return events
 
 
+def _target_identity(base_url: str) -> str:
+    parsed = urlsplit(str(base_url).strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError("验收目标地址必须是无凭据的 HTTP(S) URL")
+    host = parsed.hostname.lower() if parsed.hostname else ""
+    port = parsed.port
+    default = (parsed.scheme == "http" and port in {None, 80}) or (
+        parsed.scheme == "https" and port in {None, 443}
+    )
+    authority = host if default else f"{host}:{port}"
+    return f"{parsed.scheme}://{authority}{parsed.path.rstrip('/')}"
+
+
+def _input_inventory_fingerprint(root: Path) -> str:
+    if not root.exists() or not root.is_dir():
+        raise ValueError("验收输入目录不存在")
+    entries: list[tuple[str, str]] = []
+    for path in sorted(item for item in root.rglob("*") if item.is_file()):
+        relative = path.relative_to(root).as_posix()
+        entries.append((hashlib.sha256(relative.encode("utf-8")).hexdigest(), _file_sha256(path)))
+    return hashlib.sha256(
+        json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+class _ManifestProcessLock:
+    """Small cross-platform process lock with no runtime dependency."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.handle = None
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = self.path.open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, BlockingIOError) as exc:
+            self.handle.close()
+            self.handle = None
+            raise RuntimeError("已有另一个验收 runner 正在使用此 manifest") from exc
+
+    def release(self) -> None:
+        if self.handle is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.handle.close()
+            self.handle = None
+
+
 class AcceptanceRunner:
     def __init__(
         self, *, base_url: str, input_root: Path, manifest_path: Path
     ) -> None:
         settings = get_settings()
         self.settings = settings
-        self.budget = AcceptanceBudget.from_settings(settings)
-        self._budget_reserved_task_ids: set[str] = set()
         self.input_root = input_root
         self.manifest_path = manifest_path
-        self.client = httpx.Client(
-            base_url=base_url,
-            timeout=httpx.Timeout(180.0, connect=10.0),
-            follow_redirects=False,
-            headers={
-                "X-Internal-Token": settings.internal_api_token,
-                "X-Admin-Token": settings.admin_api_token,
+        self._manifest_lock = _ManifestProcessLock(manifest_path.with_name(manifest_path.name + ".lock"))
+        self._manifest_lock.acquire()
+        self._closed = False
+        try:
+            target_identity = _target_identity(base_url)
+            input_fingerprint = _input_inventory_fingerprint(input_root)
+            existing = self._load_manifest_if_present(
+                target_identity=target_identity,
+                build_version=str(settings.build_version),
+                input_fingerprint=input_fingerprint,
+            )
+        except Exception:
+            self._manifest_lock.release()
+            raise
+        if existing is None:
+            run_id = f"cleaning-{uuid.uuid4().hex}"
+            run_fingerprint = hashlib.sha256(
+                f"{run_id}\0{target_identity}\0{settings.build_version}\0{input_fingerprint}".encode()
+            ).hexdigest()
+        else:
+            run_id = str(existing["run_id"])
+            run_fingerprint = str(existing["run_fingerprint"])
+        self._manifest = existing or {
+            "schema_version": 4,
+            "kind": "acceptance_cleanup_manifest",
+            "run_id": run_id,
+            "run_fingerprint": run_fingerprint,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "scope": "automated_cleaning_acceptance",
+            "identity": {
+                "target": target_identity,
+                "build_version": str(settings.build_version),
+                "input_inventory_sha256": input_fingerprint,
             },
-        )
-        self.knowledge_clients = {
-            "general": DifyKnowledgeClient(
-                settings.knowledge_base_url,
-                settings.dify_knowledge_api_key,
-                settings.dify_general_dataset_id,
-                timeout=60,
-            ),
-            "course": DifyKnowledgeClient(
-                settings.knowledge_base_url,
-                settings.dify_knowledge_api_key,
-                settings.dify_course_dataset_id,
-                timeout=60,
-            ),
+            "budget": {
+                "max_yuan": f"{AcceptanceBudget.from_settings(settings).max_yuan:.2f}",
+                "spent_yuan": "0.00",
+                "unknown_holds": {},
+                "approval_intents": {},
+            },
+            "targets": {
+                "dify_documents": {"general": [], "course": []},
+                "cleaning_batch_ids": [],
+                "course_ids": [],
+                "route_ids": [],
+                "direction_codes": [],
+                "redis_keys": [],
+                "chat_user_ids": [],
+            },
         }
+        self.budget = AcceptanceBudget.from_snapshot(
+            self._manifest["budget"], fallback_max=settings.acceptance_cleaning_budget_max_yuan
+        )
+        self._budget_reserved_task_ids: set[str] = set(
+            str(key)
+            for key, value in (self._manifest["budget"].get("approval_intents") or {}).items()
+            if isinstance(value, dict) and value.get("reserved")
+        )
+        try:
+            self.client = httpx.Client(
+                base_url=base_url,
+                timeout=httpx.Timeout(180.0, connect=10.0),
+                follow_redirects=False,
+                headers={
+                    "X-Internal-Token": settings.internal_api_token,
+                    "X-Admin-Token": settings.admin_api_token,
+                },
+            )
+            self.knowledge_clients = {
+                "general": DifyKnowledgeClient(
+                    settings.knowledge_base_url,
+                    settings.dify_knowledge_api_key,
+                    settings.dify_general_dataset_id,
+                    timeout=60,
+                ),
+                "course": DifyKnowledgeClient(
+                    settings.knowledge_base_url,
+                    settings.dify_knowledge_api_key,
+                    settings.dify_course_dataset_id,
+                    timeout=60,
+                ),
+            }
+        except Exception:
+            self._manifest_lock.release()
+            raise
         self.report: dict[str, Any] = {
             "schema_version": "2.0",
-            "run_id": f"cleaning-{uuid.uuid4().hex}",
+            "run_id": run_id,
             "tested_at": datetime.now(timezone.utc).isoformat(),
             "build_version": settings.build_version,
             "cases": [],
@@ -754,33 +884,65 @@ class AcceptanceRunner:
                 "remaining_yuan": f"{self.budget.max_yuan:.2f}",
             },
         }
-        self._manifest: dict[str, Any] = {
-            "schema_version": 3,
-            "kind": "acceptance_cleanup_manifest",
-            "run_id": self.report["run_id"],
-            "created_at": self.report["tested_at"],
-            "build_version": settings.build_version,
-            "scope": "automated_cleaning_acceptance",
-            "targets": {
-                "dify_documents": {"general": [], "course": []},
-                "cleaning_batch_ids": [],
-                "course_ids": [],
-                "route_ids": [],
-                "direction_codes": [],
-                "redis_keys": [],
-                "chat_user_ids": [],
-            },
-        }
-        self._initial_direction_codes = self._direction_codes()
+        self._write_manifest()
+        try:
+            self._initial_direction_codes = self._direction_codes()
+        except Exception:
+            self.client.close()
+            for client in self.knowledge_clients.values():
+                client.close()
+            self._manifest_lock.release()
+            raise
+        self._manifest["targets"]["direction_codes"] = sorted(self._initial_direction_codes)
         self._write_manifest()
 
     def close(self) -> None:
-        self.client.close()
-        for client in self.knowledge_clients.values():
-            client.close()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.client.close()
+            for client in self.knowledge_clients.values():
+                client.close()
+        finally:
+            self._manifest_lock.release()
+
+    def _load_manifest_if_present(
+        self, *, target_identity: str, build_version: str, input_fingerprint: str
+    ) -> dict[str, Any] | None:
+        if not self.manifest_path.exists():
+            return None
+        try:
+            payload = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            integrity = payload.pop("integrity")
+            expected = hashlib.sha256(
+                json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if not isinstance(integrity, dict) or integrity.get("manifest_sha256") != expected:
+                raise ValueError("验收 manifest 完整性校验失败")
+            if payload.get("schema_version") != 4 or payload.get("kind") != "acceptance_cleanup_manifest":
+                raise ValueError("验收 manifest 版本或类型不受支持")
+            identity = payload.get("identity")
+            if not isinstance(identity, dict) or not payload.get("run_id") or not payload.get("run_fingerprint"):
+                raise ValueError("验收 manifest 缺少绑定身份")
+            if (
+                identity.get("target") != target_identity
+                or identity.get("build_version") != build_version
+                or identity.get("input_inventory_sha256") != input_fingerprint
+            ):
+                raise ValueError("验收 manifest 与当前目标、构建或输入不匹配")
+            budget = payload.get("budget")
+            if not isinstance(budget, dict):
+                raise ValueError("验收 manifest 缺少预算镜像")
+            AcceptanceBudget.from_snapshot(budget, fallback_max=self.settings.acceptance_cleaning_budget_max_yuan)
+            payload["integrity"] = integrity
+            return payload
+        except (OSError, ValueError, TypeError, json.JSONDecodeError, KeyError) as exc:
+            raise RuntimeError(f"无法安全恢复验收 manifest：{exc}") from exc
 
     def _write_manifest(self) -> None:
         payload = dict(self._manifest)
+        payload.pop("integrity", None)
         payload["targets"] = {
             key: (
                 {
@@ -803,16 +965,29 @@ class AcceptanceRunner:
             ).hexdigest()
         }
         self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.manifest_path.with_suffix(
-            f"{self.manifest_path.suffix}.tmp"
+        temporary = self.manifest_path.with_name(
+            f".{self.manifest_path.name}.{secrets.token_hex(8)}.tmp"
         )
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        os.chmod(temporary, 0o600)
-        temporary.replace(self.manifest_path)
-        os.chmod(self.manifest_path, 0o600)
+        try:
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o600)
+            temporary.replace(self.manifest_path)
+            os.chmod(self.manifest_path, 0o600)
+        finally:
+            temporary.unlink(missing_ok=True)
+        self._manifest["integrity"] = payload["integrity"]
+
+    def _persist_budget(self) -> None:
+        self._manifest["budget"].update(self.budget.snapshot())
+        self._write_manifest()
+
+    def _approval_intent(self, task_id: str) -> dict[str, Any] | None:
+        intents = self._manifest["budget"].setdefault("approval_intents", {})
+        value = intents.get(task_id)
+        return value if isinstance(value, dict) else None
 
     def _record_batch(self, batch_id: str) -> None:
         targets = self._manifest["targets"]
@@ -867,6 +1042,8 @@ class AcceptanceRunner:
                 data={
                     "strategy_code": spec["strategy"],
                     "upload_mode": upload_mode,
+                    "acceptance_run_id": self._manifest["run_id"],
+                    "acceptance_run_fingerprint": self._manifest["run_fingerprint"],
                     "common_metadata": json.dumps(
                         {
                             "review_status": "approved",
@@ -918,6 +1095,8 @@ class AcceptanceRunner:
                 data={
                     "strategy_code": spec["strategy"],
                     "upload_mode": upload_mode,
+                    "acceptance_run_id": self._manifest["run_id"],
+                    "acceptance_run_fingerprint": self._manifest["run_fingerprint"],
                     "common_metadata": json.dumps({"review_status": "approved"}),
                 },
                 files=[
@@ -961,22 +1140,46 @@ class AcceptanceRunner:
             fingerprint = str(task.get("candidate_fingerprint") or "")
             if not task_id or not fingerprint:
                 raise RuntimeError("model batch approval payload is incomplete")
+            prior = self._approval_intent(task_id)
+            if prior and prior.get("status") in {"unknown", "submitted", "approved"}:
+                if prior.get("fingerprint") != fingerprint:
+                    raise RuntimeError("model batch approval candidate changed after persisted intent")
+                if prior.get("status") == "unknown":
+                    raise RuntimeError("model batch approval response is unknown; refusing automatic retry")
+                continue
             if task_id not in self._budget_reserved_task_ids:
                 estimated = task.get("estimated_cost_high") or task.get("estimated_cost") or 0
-                self.budget.reserve(estimated)
+                reserved = self.budget.reserve(estimated)
                 self._budget_reserved_task_ids.add(task_id)
+                self._manifest["budget"].setdefault("approval_intents", {})[task_id] = {
+                    "fingerprint": fingerprint,
+                    "status": "intent",
+                    "reserved": True,
+                    "estimated_yuan": f"{reserved:.2f}",
+                }
+                self._persist_budget()
                 self.report["acceptance_budget"] = {
                     "max_yuan": f"{self.budget.max_yuan:.2f}",
                     "spent_yuan": f"{self.budget.spent_yuan:.2f}",
                     "remaining_yuan": f"{self.budget.remaining_yuan:.2f}",
                 }
-            response = self.client.post(
-                f"/internal/v1/admin/knowledge-bases/{kb}/upload-batches/{batch_id}/"
-                f"model-tasks/{task_id}/approve",
-                data={"candidate_fingerprint": fingerprint},
-            )
+            try:
+                response = self.client.post(
+                    f"/internal/v1/admin/knowledge-bases/{kb}/upload-batches/{batch_id}/"
+                    f"model-tasks/{task_id}/approve",
+                    data={"candidate_fingerprint": fingerprint},
+                )
+            except Exception:
+                self._manifest["budget"]["approval_intents"][task_id]["status"] = "unknown"
+                self._manifest["budget"].setdefault("unknown_holds", {})[task_id] = True
+                self._persist_budget()
+                raise RuntimeError("model batch approval response is unknown; refusing automatic retry")
             if response.status_code != 200:
+                self._manifest["budget"]["approval_intents"][task_id]["status"] = "rejected"
+                self._persist_budget()
                 raise RuntimeError("model batch approval was rejected")
+            self._manifest["budget"]["approval_intents"][task_id]["status"] = "submitted"
+            self._persist_budget()
             self.report["model_batch_approvals"] += 1
 
     def _wait_batch(self, kb: str, batch_id: str) -> dict[str, Any]:

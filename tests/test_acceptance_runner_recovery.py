@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "scripts" / "full_cleaning_acceptance.py"
+SPEC = importlib.util.spec_from_file_location("full_cleaning_acceptance", SCRIPT)
+assert SPEC and SPEC.loader
+runner_module = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(runner_module)
+
+
+class FakeResponse:
+    def __init__(self, status_code: int, body: dict):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class FakeClient:
+    def __init__(self, manifest: Path):
+        self.manifest = manifest
+        self.calls: list[tuple[str, str, dict]] = []
+        self.fail_approval = False
+
+    def get(self, path: str, **kwargs):
+        self.calls.append(("GET", path, kwargs))
+        assert self.manifest.exists()
+        return FakeResponse(200, {"items": []})
+
+    def post(self, path: str, **kwargs):
+        self.calls.append(("POST", path, kwargs))
+        if path.endswith("/approve") and self.fail_approval:
+            raise httpx.ReadTimeout("synthetic response loss")
+        if path.endswith("/upload-batches"):
+            return FakeResponse(200, {"batch_id": "batch-1"})
+        return FakeResponse(200, {})
+
+    def close(self):
+        return None
+
+
+class FakeKnowledge:
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def setup_runner(monkeypatch, tmp_path):
+    root = tmp_path / "inputs"
+    root.mkdir()
+    (root / "sample.md").write_text("synthetic acceptance", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    client = FakeClient(manifest)
+    settings = SimpleNamespace(
+        build_version="test-build",
+        acceptance_cleaning_budget_max_yuan=5.0,
+        internal_api_token="internal",
+        admin_api_token="admin",
+        knowledge_base_url="http://dify",
+        dify_knowledge_api_key="key",
+        dify_general_dataset_id="general",
+        dify_course_dataset_id="course",
+    )
+    monkeypatch.setattr(runner_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(runner_module, "DifyKnowledgeClient", FakeKnowledge)
+    monkeypatch.setattr(runner_module.httpx, "Client", lambda **kwargs: client)
+    return runner_module, root, manifest, client
+
+
+def test_manifest_precedes_first_http_and_resumes_identity(setup_runner):
+    module, root, manifest, client = setup_runner
+    runner = module.AcceptanceRunner(base_url="http://api:8000/", input_root=root, manifest_path=manifest)
+    first = json.loads(manifest.read_text(encoding="utf-8"))
+    assert first["schema_version"] == 4
+    assert first["run_id"] and first["run_fingerprint"]
+    assert client.calls and client.calls[0][0] == "GET"
+    runner.close()
+    resumed = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    assert resumed.report["run_id"] == first["run_id"]
+    assert resumed._manifest["run_fingerprint"] == first["run_fingerprint"]
+    resumed.close()
+
+
+def test_corrupt_manifest_fails_closed_without_overwrite(setup_runner):
+    module, root, manifest, _ = setup_runner
+    manifest.write_text('{"schema_version": 4, "kind": "acceptance_cleanup_manifest"}', encoding="utf-8")
+    original = manifest.read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError, match="manifest"):
+        module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    assert manifest.read_text(encoding="utf-8") == original
+
+
+def test_uploads_forward_run_pair(setup_runner):
+    module, root, manifest, client = setup_runner
+    runner = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    runner._upload(case_id="sample", path=root / "sample.md", spec={"strategy": "raw_acceptance", "kb": "general"})
+    data = next(kwargs["data"] for method, path, kwargs in client.calls if method == "POST" and path.endswith("/upload-batches"))
+    assert data["acceptance_run_id"] == runner._manifest["run_id"]
+    assert data["acceptance_run_fingerprint"] == runner._manifest["run_fingerprint"]
+    runner.close()
+
+
+def test_multi_upload_forwards_run_pair(setup_runner):
+    module, root, manifest, client = setup_runner
+    second = root / "second.md"
+    second.write_text("second synthetic acceptance", encoding="utf-8")
+    runner = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    runner._upload_many(
+        case_id="multi",
+        paths=[root / "sample.md", second],
+        spec={"strategy": "raw_acceptance", "kb": "general"},
+    )
+    data = next(kwargs["data"] for method, path, kwargs in client.calls if method == "POST" and path.endswith("/upload-batches"))
+    assert data["acceptance_run_id"] == runner._manifest["run_id"]
+    assert data["acceptance_run_fingerprint"] == runner._manifest["run_fingerprint"]
+    runner.close()
+
+
+def test_unknown_approval_is_persisted_and_not_retried(setup_runner):
+    module, root, manifest, client = setup_runner
+    runner = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    client.fail_approval = True
+    task = [{"mode": "batch", "status": "awaiting_approval", "task_id": "task-1", "candidate_fingerprint": "f" * 64, "estimated_cost_high": "0.01"}]
+    with pytest.raises(RuntimeError, match="unknown"):
+        runner._approve_batch_model_tasks(kb="general", batch_id="b", tasks=task)
+    persisted = json.loads(manifest.read_text(encoding="utf-8"))
+    assert persisted["budget"]["approval_intents"]["task-1"]["status"] == "unknown"
+    calls = len(client.calls)
+    with pytest.raises(RuntimeError, match="unknown"):
+        runner._approve_batch_model_tasks(kb="general", batch_id="b", tasks=task)
+    assert len(client.calls) == calls
+    runner.close()
+
+
+def test_second_process_cannot_open_same_manifest(setup_runner):
+    module, root, manifest, _ = setup_runner
+    first = module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    with pytest.raises(RuntimeError, match="另一个验收 runner"):
+        module.AcceptanceRunner(base_url="http://api:8000", input_root=root, manifest_path=manifest)
+    first.close()

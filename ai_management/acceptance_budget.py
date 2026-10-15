@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 from .config import Settings, get_settings
 
@@ -19,7 +19,9 @@ def _money(value: object) -> Decimal:
         raise ValueError("费用必须是非负数字") from exc
     if not amount.is_finite() or amount < 0:
         raise ValueError("费用必须是非负有限数字")
-    return amount.quantize(Decimal("0.01"))
+    # A local mirror must never make a positive hold disappear through
+    # cent-rounding.  The server ledger remains authoritative.
+    return amount.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
 
 
 @dataclass(slots=True)
@@ -45,6 +47,21 @@ class AcceptanceBudget:
             )
         self.spent_yuan += amount
         return amount
+
+    @classmethod
+    def from_snapshot(cls, snapshot: dict[str, object], *, fallback_max: object) -> "AcceptanceBudget":
+        maximum = _money(snapshot.get("max_yuan", fallback_max))
+        spent = _money(snapshot.get("spent_yuan", "0"))
+        if spent > maximum:
+            raise ValueError("验收预算镜像已超过上限")
+        return cls(max_yuan=maximum, spent_yuan=spent)
+
+    def snapshot(self) -> dict[str, str]:
+        return {
+            "max_yuan": f"{self.max_yuan:.2f}",
+            "spent_yuan": f"{self.spent_yuan:.2f}",
+            "remaining_yuan": f"{self.remaining_yuan:.2f}",
+        }
 
 
 __all__ = ["AcceptanceBudget", "AcceptanceBudgetExceeded"]
