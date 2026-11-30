@@ -13,9 +13,17 @@ from sqlalchemy import select
 from .cleaning_operations import adopt_dify_operation, operation_key, settle_operation
 from .config import get_settings
 from .db import SessionLocal
-from .models import CleaningBatch, CleaningOperation, ModelCleaningTask
+from .models import (
+    CleaningBatch,
+    CleaningDocument,
+    CleaningFile,
+    CleaningOperation,
+    DifyPublicationShard,
+    ModelCleaningTask,
+)
 
 ACTION_NAMES = ("inspect", "adopt", "manual-absent", "settle", "authorize-next-generation")
+BATCH_KINDS = {"bailian_file_upload", "bailian_batch_create"}
 
 
 def _evidence_hash(value: str) -> str:
@@ -225,18 +233,19 @@ def apply_operation_action(
                 tickets.append(ticket)
             if existing_scopes and existing_scopes != incoming_scopes:
                 raise ValueError("同 generation 的完整 scope manifest 不一致")
-            batch_kinds = {
-                kind
-                for kind, _fingerprint, _ordinal in incoming_scopes
-                if kind in {"bailian_file_upload", "bailian_batch_create"}
-            }
-            if batch_kinds and batch_kinds != {"bailian_file_upload", "bailian_batch_create"}:
+            kinds = {kind for kind, _, _ in incoming_scopes}
+            source_kind = operation.kind
+            if kinds & BATCH_KINDS and (
+                kinds != BATCH_KINDS or source_kind not in BATCH_KINDS | {"legacy_owner_guard"}
+            ):
                 raise ValueError("Batch upload/create 必须是完整原子成组 manifest")
 
             # Batch recovery is authorized against the model task's frozen
             # artifact descriptors.  The descriptor set is written before
             # the first provider call; paths are intentionally ignored here.
-            if operation.batch_id:
+            if kinds == BATCH_KINDS or source_kind in BATCH_KINDS:
+                if kinds != BATCH_KINDS or operation.owner_type != "model_task":
+                    raise ValueError("Batch recovery source/scope 不匹配")
                 task = session.scalar(
                     select(ModelCleaningTask).where(
                         ModelCleaningTask.batch_id == operation.batch_id,
@@ -259,6 +268,8 @@ def apply_operation_action(
                     source_action = "upload"
                 elif operation.kind == "bailian_batch_create":
                     source_action = "create"
+                elif operation.kind == "legacy_owner_guard" and task.mode == "batch":
+                    source_action = ""
                 else:
                     raise ValueError("Batch recovery source operation kind 非法")
                 matched_phase = None
@@ -266,7 +277,13 @@ def apply_operation_action(
                     ("initial", "batch-"),
                     ("repair", "repair-"),
                 ):
-                    if source_marker == f"{phase_prefix}{source_action}:{source_fingerprint[:32]}":
+                    if source_action and source_marker == f"{phase_prefix}{source_action}:{source_fingerprint[:32]}":
+                        matched_phase = candidate_phase
+                        break
+                    if not source_action and all(
+                        marker == f"{phase_prefix}{'upload' if kind == 'bailian_file_upload' else 'create'}:{fingerprint[:32]}"
+                        for (kind, fingerprint, _), marker in incoming_scopes.items()
+                    ):
                         matched_phase = candidate_phase
                         break
                 if matched_phase is None:
@@ -348,6 +365,36 @@ def apply_operation_action(
                         expected_marker = f"{phase_prefix}{action}:{fingerprint[:32]}"
                         if marker != expected_marker:
                             raise ValueError("Batch upload/create marker 与冻结 fingerprint 不匹配")
+            elif operation.batch_id:
+                if operation.owner_type in {"cleaning_document", "publication_shard"}:
+                    owner = (
+                        CleaningDocument if operation.owner_type == "cleaning_document"
+                        else DifyPublicationShard
+                    )
+                    owner_batch = session.scalar(
+                        select(CleaningFile.batch_id)
+                        .join(owner, owner.file_id == CleaningFile.id)
+                        .where(owner.id == operation.owner_id)
+                    )
+                    expected_kind = "dify_document_create"
+                elif operation.owner_type == "model_task":
+                    model_task = session.get(ModelCleaningTask, operation.owner_id)
+                    owner_batch = model_task.batch_id if model_task and model_task.mode == "realtime" else None
+                    expected_kind = "bailian_realtime_call"
+                else:
+                    raise ValueError("非 Batch recovery owner 类型不匹配")
+                if owner_batch != operation.batch_id or kinds != {expected_kind}:
+                    raise ValueError("非 Batch recovery owner/batch/kind 不匹配")
+                if source_kind != "legacy_owner_guard":
+                    expected_scope = (source_kind, operation.request_fingerprint, operation.ordinal)
+                    if incoming_scopes != {expected_scope: operation.provider_marker}:
+                        raise ValueError("非 Batch recovery scope 与源操作不匹配")
+                elif len(incoming_scopes) != 1:
+                    raise ValueError("历史非 Batch recovery 只允许一个精确操作")
+                if expected_kind == "bailian_realtime_call":
+                    for marker in incoming_scopes.values():
+                        if not marker.startswith(f"realtime:{operation.owner_id}:"):
+                            raise ValueError("Realtime provider marker 不匹配精确 owner")
             session.flush()
         result["authorized_generation"] = generation
         result["prepared_operation_ids"] = [ticket.id for ticket in tickets]

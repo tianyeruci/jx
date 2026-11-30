@@ -867,4 +867,12 @@ def delete_user_conversation(
                 )
         session.delete(conversation)
         session.commit()
-        return targets
+    if targets:
+        from .workers.tasks.maintenance import delete_dify_business_conversation
+
+        for external_id, _ in targets:
+            try:
+                delete_dify_business_conversation.delay(external_id)
+            except Exception:
+                logger.exception("failed to dispatch durable business conversation deletion")
+    return targets

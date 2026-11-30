@@ -132,7 +132,8 @@ class DifyAppClient:
                     headers=self.headers,
                     json={"user": user},
                 )
-                self._raise(response)
+                if response.status_code != 404:
+                    self._raise(response)
         except ServiceError:
             raise
         except httpx.RequestError as exc:

@@ -78,6 +78,32 @@ def setup_runner(monkeypatch, tmp_path):
     return runner_module, root, manifest, client, settings
 
 
+def test_cli_resumes_with_identical_generated_inputs(setup_runner, monkeypatch):
+    module, root, manifest, _, _ = setup_runner
+    monkeypatch.setattr(module, "CASE_SPECS", {})
+    monkeypatch.setattr(module, "_acceptance_case_specs", lambda: {})
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            str(SCRIPT), "--base-url", "http://api:8000", "--input-root", str(root),
+            "--manifest-path", str(manifest), "--skip-batch-submission",
+        ],
+    )
+    monkeypatch.setattr(module.AcceptanceRunner, "run_multi_case", lambda *args: None)
+    monkeypatch.setattr(module.AcceptanceRunner, "run_public_chat_checks", lambda self: None)
+    assert module.main() == 0
+    original = json.loads(manifest.read_text(encoding="utf-8"))
+    fingerprint = module._input_inventory_fingerprint(root)
+    assert module.main() == 0
+    resumed = json.loads(manifest.read_text(encoding="utf-8"))
+    assert resumed["run_id"] == original["run_id"]
+    assert module._input_inventory_fingerprint(root) == fingerprint
+    (root / "_generated" / "consult-safe.pdf").unlink()
+    with pytest.raises(ValueError, match="缺少原始合成样本"):
+        module.main()
+    assert not (root / "_generated" / "consult-safe.pdf").exists()
+
+
 def test_manifest_precedes_first_http_and_resumes_identity(setup_runner):
     module, root, manifest, client, _ = setup_runner
     runner = module.AcceptanceRunner(

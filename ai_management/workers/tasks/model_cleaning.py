@@ -2253,11 +2253,10 @@ def _plan_post_publication_unlocked(session, batch_id: str) -> list[str]:
                 document.shard_id = shard.id
                 document.shard_parent_index = parent_index
             shard_ids.append(shard.id)
-    session.commit()
     return shard_ids
 
 
-def _plan_post_publication(session, batch_id: str) -> list[str]:
+def _plan_post_publication(session, batch_id: str, *, before_commit=None) -> list[str]:
     """Plan post shards under one knowledge-base/contract publication lock."""
 
     from ...cleaning import _assert_reopen_capacity
@@ -2272,7 +2271,11 @@ def _plan_post_publication(session, batch_id: str) -> list[str]:
     ) as acquired:
         if not acquired:
             raise RuntimeError("同一清洗契约正在规划发布，请稍后重试")
-        return _plan_post_publication_unlocked(session, batch_id)
+        shard_ids = _plan_post_publication_unlocked(session, batch_id)
+        if before_commit is not None:
+            before_commit(shard_ids)
+        session.commit()
+        return shard_ids
 
 
 def _fallback_failed_model_documents(
@@ -2519,12 +2522,13 @@ def _finish_model_task_bound(session, task_id: str) -> None:
         # A batch can contain a publishable post file and an all-review
         # file.  Refresh every file before queuing shards so the latter
         # never remains falsely stuck in awaiting_model.
-        shard_ids = _plan_post_publication(session, batch.id)
-        if shard_ids:
-            batch.status = "partially_completed"
-        else:
-            _finish_batch(session, batch.id)
-        session.commit()
+        def finish_post_batch(shard_ids: list[str]) -> None:
+            if shard_ids:
+                batch.status = "partially_completed"
+            else:
+                _finish_batch(session, batch.id)
+
+        shard_ids = _plan_post_publication(session, batch.id, before_commit=finish_post_batch)
         for shard_id in shard_ids:
             publish_dify_shard.apply_async(args=[shard_id], queue="ai_publication")
     elif batch:
@@ -2682,6 +2686,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                     source_metadata = dict(document.metadata_json or {})
                     source_chunking = dict(document.chunking_json or {})
                     audit = dict(document.audit_json or {})
+                    retry_generation = int(audit.get("_realtime_retry_generation") or 0)
                     audit["model_attempts"] = 1
                     document.audit_json = audit
                     session.commit()
@@ -2702,6 +2707,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                             model=task.model,
                             session=session,
                             model_task=task,
+                            generation=retry_generation,
                             ordinal=document.sequence,
                         )
                         _apply_model_payload(
@@ -2742,6 +2748,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 model=task.model,
                                 session=session,
                                 model_task=task,
+                                generation=retry_generation,
                                 ordinal=document.sequence,
                             )
                             _apply_model_payload(
@@ -2824,7 +2831,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                     repair_hint=repair_hint,
                                     session=session,
                                     model_task=task,
-                                    generation=1,
+                                    generation=retry_generation + 1,
                                     ordinal=document.sequence,
                                 )
                                 _apply_model_payload(
@@ -4502,6 +4509,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                         touched_files = {str(document.file_id) for document in retry_documents}
                         for file_id in touched_files:
                             _refresh_file_state(session, file_id, commit=False)
+                        batch.status = "processing"
                         if batch.strategy_code in POST_STRATEGIES:
                             fallback_shard_ids = _plan_post_publication(session, task.batch_id)
                         else:
@@ -4510,8 +4518,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 for document in retry_documents
                                 if document.status == "pending"
                             ]
-                        batch.status = "processing"
-                        session.commit()
+                            session.commit()
                         _cleanup_provider_files_for_task(client, task_id, old_file_ids)
                         _queue_publication_outputs(fallback_pending_ids, fallback_shard_ids)
                         return True
@@ -4680,11 +4687,15 @@ def publish_dify_shard(self, shard_id: str) -> bool:
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
+    from .cleaning import (
+        _compensate_publication_receipt,
+        _finish_pending_publication_cleanup,
+        _publication_receipt,
+    )
+
     client: DifyKnowledgeClient | None = None
     created_id = ""
-    cleanup_dataset_id = ""
     replaced_document_id = ""
-    compensation_failed = False
     try:
         with SessionLocal() as session:
             shard = session.scalar(
@@ -4737,7 +4748,6 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                 if shard.file.batch.knowledge_base_code == "general"
                 else settings.dify_course_dataset_id
             )
-            cleanup_dataset_id = dataset_id
             client = DifyKnowledgeClient(
                 settings.knowledge_base_url,
                 settings.dify_knowledge_api_key,
@@ -4745,7 +4755,6 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                 timeout=180,
             )
             shard_metadata = dict(shard.metadata_json or {})
-            pending_remote_id = str(shard_metadata.get("_pending_dify_document_id") or "")
             replaced_document_id = str(
                 shard_metadata.get("_replacement_document_id") or shard.dify_document_id or ""
             )
@@ -4755,23 +4764,9 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                 document.status = "shard_indexing"
                 document.stage = "shard_indexing"
             session.commit()
-            if pending_remote_id:
-                try:
-                    client.delete_document(pending_remote_id)
-                    shard_metadata.pop("_pending_dify_document_id", None)
-                except Exception as exc:
-                    session.add(
-                        ExternalDeletionTask(
-                            kind="dify_document",
-                            external_id=pending_remote_id,
-                            payload={"dataset_id": dataset_id},
-                            attempts=0,
-                            last_error=safe_exception_message(exc, limit=1000),
-                        )
-                    )
-                    shard_metadata.pop("_pending_dify_document_id", None)
-                shard.metadata_json = shard_metadata
-                session.commit()
+            _finish_pending_publication_cleanup(
+                session, client, "publication_shard", shard.id, shard.file.batch_id
+            )
             from ...cleaning import finalize_knowledge_markdown
 
             shard.markdown = finalize_knowledge_markdown(shard.markdown)
@@ -4955,15 +4950,17 @@ def publish_dify_shard(self, shard_id: str) -> bool:
         return True
     except Exception as exc:
         logger.exception("Dify publication shard failed")
-        if client and created_id:
-            try:
-                client.delete_document(created_id)
-            except Exception:
-                compensation_failed = True
-                logger.exception("failed to compensate Dify shard")
         with SessionLocal() as session:
             shard = session.get(DifyPublicationShard, shard_id)
             if shard:
+                if shard.status == "succeeded":
+                    return True
+                if client and created_id:
+                    operation = _publication_receipt(
+                        session, "publication_shard", shard.id, shard.file.batch_id, created_id
+                    )
+                    if operation is not None:
+                        _compensate_publication_receipt(session, operation, client)
                 # If a new remote document was created and then failed during
                 # indexing/metadata, it was compensated above.  Restore the
                 # prior remote ID (if any) so the retry can replace it rather
@@ -4971,23 +4968,9 @@ def publish_dify_shard(self, shard_id: str) -> bool:
                 shard.dify_document_id = replaced_document_id or None
                 if not replaced_document_id:
                     shard.dify_batch_id = None
-                if not compensation_failed:
-                    metadata = dict(shard.metadata_json or {})
-                    metadata.pop("_pending_dify_document_id", None)
-                    shard.metadata_json = metadata
-                if compensation_failed and created_id:
-                    # Keep a durable exact cleanup target when compensation
-                    # itself failed; the external-deletion worker can retry
-                    # it after this task has been marked pending/failed.
-                    session.add(
-                        ExternalDeletionTask(
-                            kind="dify_document",
-                            external_id=created_id,
-                            payload={"dataset_id": cleanup_dataset_id},
-                            attempts=0,
-                            last_error="发布异常后的 Dify 文档补偿删除失败，等待重试",
-                        )
-                    )
+                metadata = dict(shard.metadata_json or {})
+                metadata.pop("_pending_dify_document_id", None)
+                shard.metadata_json = metadata
                 shard.status = "shard_pending" if shard.attempts < 2 else "failed"
                 shard.last_error = safe_exception_message(exc, limit=2000)
                 for document in shard.documents:

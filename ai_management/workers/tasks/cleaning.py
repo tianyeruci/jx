@@ -198,6 +198,70 @@ def _remove_or_disable_document(client: DifyKnowledgeClient, document_id: str) -
         return False
 
 
+def _publication_receipt(session, owner_type, owner_id, batch_id, document_id):
+    return session.scalar(
+        select(CleaningOperation)
+        .where(
+            CleaningOperation.kind == "dify_document_create",
+            CleaningOperation.owner_type == owner_type,
+            CleaningOperation.owner_id == owner_id,
+            CleaningOperation.batch_id == batch_id,
+            CleaningOperation.provider_resource_id == document_id,
+            CleaningOperation.state == "succeeded",
+        )
+        .order_by(CleaningOperation.generation.desc())
+        .limit(1)
+    )
+
+
+def _compensate_publication_receipt(session, operation, client, *, replace_applied=False) -> bool:
+    if operation.resolution == "publication_compensated":
+        return True
+    if (
+        operation.business_applied_at is not None
+        and not replace_applied
+        and operation.resolution != "publication_cleanup_pending"
+    ):
+        return False
+    operation.resolution = "publication_cleanup_pending"
+    session.commit()
+    try:
+        # A disabled document still exists under the same provider marker.
+        # Require definitive deletion before allowing another generation.
+        client.delete_document(operation.provider_resource_id)
+    except Exception:
+        logger.exception("Dify publication compensation requires retry")
+        cleanup = _ensure_document_cleanup_task(
+            session, operation.provider_resource_id, client.dataset_id
+        )
+        cleanup.payload = {**(cleanup.payload or {}), "publication_operation_id": operation.id}
+        cleanup.last_error = "发布补偿删除尚未确认"
+        session.commit()
+        return False
+    operation.resolution = "publication_compensated"
+    mark_business_applied(session, operation)
+    session.commit()
+    return True
+
+
+def _finish_pending_publication_cleanup(session, client, owner_type, owner_id, batch_id):
+    pending = list(
+        session.scalars(
+            select(CleaningOperation).where(
+                CleaningOperation.kind == "dify_document_create",
+                CleaningOperation.owner_type == owner_type,
+                CleaningOperation.owner_id == owner_id,
+                CleaningOperation.batch_id == batch_id,
+                CleaningOperation.state == "succeeded",
+                CleaningOperation.resolution == "publication_cleanup_pending",
+            )
+        )
+    )
+    for operation in pending:
+        if not _compensate_publication_receipt(session, operation, client):
+            raise RuntimeError("Dify 文档补偿删除尚未完成")
+
+
 def _queue_document_cleanup(document_id: str, dataset_id: str) -> None:
     with SessionLocal() as session:
         _ensure_document_cleanup_task(session, document_id, dataset_id)
@@ -552,6 +616,7 @@ def _publish_document(
     replaced_activity_document_ids: list[str] = []
     previous_activity_document_id = ""
     previous_activity_batch_id = ""
+    operation = None
     try:
         client = _knowledge_client(batch)
         row.status = "processing"
@@ -560,10 +625,25 @@ def _publish_document(
         row.error_code = None
         row.error_message = None
         session.commit()
+        _finish_pending_publication_cleanup(
+            session, client, "cleaning_document", row.id, batch.id
+        )
+        prior_receipt = (
+            _publication_receipt(
+                session, "cleaning_document", row.id, batch.id, row.dify_document_id
+            )
+            if row.dify_document_id
+            else None
+        )
+        if prior_receipt is not None and prior_receipt.resolution == "publication_compensated":
+            row.dify_document_id = None
+            row.dify_batch_id = None
         if batch.strategy_code == "recent_activity":
             event_id = str((row.metadata_json or {}).get("event_id") or "")
             if event_id:
-                if row.dify_document_id:
+                if row.dify_document_id and (
+                    prior_receipt is None or prior_receipt.business_applied_at is not None
+                ):
                     previous_activity_document_id = str(row.dify_document_id)
                     previous_activity_batch_id = str(row.dify_batch_id or "")
                     replaced_activity_document_ids.append(str(row.dify_document_id))
@@ -600,8 +680,17 @@ def _publish_document(
                     )
                     row.audit_json = audit
                     session.commit()
-        if row.dify_document_id and batch.strategy_code != "recent_activity":
-            if not _remove_or_disable_document(client, row.dify_document_id):
+        if (
+            row.dify_document_id
+            and batch.strategy_code != "recent_activity"
+            and (prior_receipt is None or prior_receipt.business_applied_at is not None)
+        ):
+            if prior_receipt is not None:
+                if not _compensate_publication_receipt(
+                    session, prior_receipt, client, replace_applied=True
+                ):
+                    raise RuntimeError("旧版本 Dify 文档尚未确认删除")
+            elif not _remove_or_disable_document(client, row.dify_document_id):
                 _queue_document_cleanup(row.dify_document_id, client.dataset_id)
             row.dify_document_id = None
             row.dify_batch_id = None
@@ -811,8 +900,11 @@ def _publish_document(
         if batch.strategy_code in {"course_information", "learning_route"}:
             bump_catalog_revision(session)
         if batch.strategy_code == "recent_activity":
-            for document_id in dict.fromkeys(replaced_activity_document_ids):
-                _ensure_document_cleanup_task(session, document_id, client.dataset_id)
+            replaced_activity_document_ids = [
+                item for item in replaced_activity_document_ids if item != document_id
+            ]
+            for old_id in dict.fromkeys(replaced_activity_document_ids):
+                _ensure_document_cleanup_task(session, old_id, client.dataset_id)
         session.commit()
         if replaced_activity_document_ids:
             cleanup_completed = True
@@ -848,9 +940,11 @@ def _publish_document(
         return True
     except Exception as exc:
         logger.exception("cleaning document publish failed", extra={"document_id": row.id})
-        if client and created_remote_id:
-            if not _remove_or_disable_document(client, created_remote_id):
-                _queue_document_cleanup(created_remote_id, client.dataset_id)
+        session.rollback()
+        if row.status == "succeeded":
+            return True
+        if client and created_remote_id and operation is not None:
+            _compensate_publication_receipt(session, operation, client)
         if batch.strategy_code == "recent_activity" and previous_activity_document_id:
             row.dify_document_id = previous_activity_document_id
             row.dify_batch_id = previous_activity_batch_id or None
@@ -913,6 +1007,12 @@ def _commit_source_publication(
             document.retryable = False
             document.error_code = None
             document.error_message = None
+            if document.dify_document_id:
+                operation = _publication_receipt(
+                    session, "cleaning_document", document.id, batch.id, document.dify_document_id
+                )
+                if operation is not None:
+                    mark_business_applied(session, operation)
         if batch.strategy_code == "recent_activity":
             for document in documents:
                 pending_ids = (document.audit_json or {}).get(
@@ -945,6 +1045,11 @@ def _commit_source_publication(
                     for item in candidates
                     if (item.metadata_json or {}).get("event_id") in event_ids
                 )
+            if replaced_activity_document_ids:
+                published_ids = {document.dify_document_id for document in documents}
+                replaced_activity_document_ids = [
+                    item for item in replaced_activity_document_ids if item not in published_ids
+                ]
             if replaced_activity_document_ids:
                 activity_cleanup_client = _knowledge_client(batch)
                 for document_id in dict.fromkeys(replaced_activity_document_ids):
@@ -1028,14 +1133,21 @@ def _compensate_source_publication(
             .order_by(CleaningDocument.sequence)
         )
     )
-    remote_ids = [
-        str(document.dify_document_id) for document in documents if document.dify_document_id
-    ]
-    if remote_ids:
+    if any(document.dify_document_id for document in documents):
         client = _knowledge_client(batch)
         try:
-            for document_id in remote_ids:
-                if not _remove_or_disable_document(client, document_id):
+            for document in documents:
+                document_id = document.dify_document_id
+                if not document_id:
+                    continue
+                operation = _publication_receipt(
+                    session, "cleaning_document", document.id, batch.id, document_id
+                )
+                if operation is not None:
+                    if operation.business_applied_at and operation.resolution != "publication_compensated":
+                        continue
+                    _compensate_publication_receipt(session, operation, client)
+                elif not _remove_or_disable_document(client, document_id):
                     _queue_document_cleanup(document_id, client.dataset_id)
         finally:
             client.close()

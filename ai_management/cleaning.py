@@ -188,6 +188,17 @@ def is_batch_active(session: Session, batch: CleaningBatch) -> bool:
                     | (
                         (CleaningOperation.state == "succeeded")
                         & CleaningOperation.business_applied_at.is_(None)
+                        & ~select(CleaningDocument.id)
+                        .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)
+                        .where(
+                            CleaningOperation.kind == "dify_document_create",
+                            CleaningOperation.owner_type == "cleaning_document",
+                            CleaningOperation.owner_id == CleaningDocument.id,
+                            CleaningOperation.batch_id == CleaningFile.batch_id,
+                            CleaningOperation.provider_resource_id == CleaningDocument.dify_document_id,
+                            CleaningDocument.status == "succeeded",
+                        )
+                        .exists()
                     )
                 ),
             )
@@ -2884,6 +2895,7 @@ def retry_model_contract_item(
     only scope accepted here.
     """
 
+    _assert_reopen_capacity(session, batch_id)
     task = session.scalar(
         select(ModelCleaningTask)
         .where(
@@ -2920,6 +2932,34 @@ def retry_model_contract_item(
     }:
         raise ValueError("只有模型契约或模型无响应失败条目可以精确重试")
 
+    operations = list(
+        session.scalars(
+            select(CleaningOperation).where(
+                CleaningOperation.owner_type == "model_task",
+                CleaningOperation.owner_id == task.id,
+                CleaningOperation.kind.in_(("bailian_realtime_call", "legacy_owner_guard")),
+            )
+        )
+    )
+    if any(
+        operation.kind == "legacy_owner_guard"
+        or operation.state in {"prepared", "sending", "unknown", "settled_absent"}
+        or operation.cost_state == "held"
+        for operation in operations
+    ):
+        raise ServiceError(
+            "MODEL_RETRY_RECONCILIATION_REQUIRED",
+            "此前的模型调用尚需对账，无法启动新的付费重试",
+            409,
+            False,
+        )
+    previous_audit = dict(document.audit_json or {})
+    last_generation = max(
+        [1, int(previous_audit.get("_realtime_retry_generation") or 0)]
+        + [operation.generation for operation in operations]
+    )
+    document.audit_json = {**previous_audit, "_realtime_retry_generation": last_generation + 1}
+
     previous_document_state = (
         document.status,
         document.stage,
@@ -2930,6 +2970,7 @@ def retry_model_contract_item(
     previous_task_status = task.status
     previous_task_counts = dict(task.result_counts or {})
     previous_task_usage = dict(task.actual_usage or {})
+    previous_task_error = task.last_error
     previous_batch_status = batch.status
 
     document.status = "awaiting_model"
@@ -2960,6 +3001,8 @@ def retry_model_contract_item(
         task.status = previous_task_status
         task.result_counts = previous_task_counts
         task.actual_usage = previous_task_usage
+        task.last_error = previous_task_error
+        document.audit_json = previous_audit
         batch.status = previous_batch_status
         session.commit()
         cache.delete(cleaning_batch_cache_key(batch_id))

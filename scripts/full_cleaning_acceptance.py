@@ -431,12 +431,39 @@ def _write_simple_text_pdf(path: Path, text: str, *, source_marker: str = "") ->
     path.write_bytes(payload)
 
 
-def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
+_GENERATED_CASE_FILES = {
+    "consult_safe_docx": "合成咨询成功样本.docx",
+    "consult_safe_multi_docx": "consult-safe-multi.docx",
+    "consult_gate_docx": "合成咨询隐私门禁样本.docx",
+    "consult_safe_pdf": "consult-safe.pdf",
+    "consult_safe_pdf_two": "consult-safe-two.pdf",
+    "consult_safe_multi_pdf_one": "consult-safe-multi-one.pdf",
+    "consult_safe_multi_pdf_two": "consult-safe-multi-two.pdf",
+    "consult_safe_multi_pdf_three": "consult-safe-multi-three.pdf",
+    "xiaobot_01": "xiaobot-01.md",
+    "xiaobot_02": "xiaobot-02.md",
+    "xiaobot_batch_submission": "xiaobot-batch-submission.md",
+    "course_route_catalog_synthetic": "course-route-catalog.xlsx",
+    "lead_synthetic": "lead-synthetic.md",
+    "lead_toc_synthetic": "lead-toc-synthetic.md",
+    "book_toc_synthetic": "book-toc-synthetic.md",
+    "course_synthetic": "course-synthetic.md",
+    "route_synthetic": "route-synthetic.md",
+    "raw_synthetic": "raw-synthetic.md",
+}
+
+
+def _generate_consultation_docx(case_root: Path, *, resume: bool = False) -> dict[str, Path]:
     generated = case_root / "_generated"
+    paths = {case_id: generated / name for case_id, name in _GENERATED_CASE_FILES.items()}
+    if resume:
+        if not all(path.is_file() for path in paths.values()):
+            raise ValueError("恢复验收缺少原始合成样本")
+        return paths
     generated.mkdir(parents=True, exist_ok=True)
     run_marker = uuid.uuid4().hex[:12]
 
-    safe = generated / "合成咨询成功样本.docx"
+    safe = paths["consult_safe_docx"]
     document = Document()
     document.add_heading("合成个人商业咨询案例", level=1)
     document.add_paragraph("案例主题：产品与客户")
@@ -444,14 +471,14 @@ def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
     document.core_properties.subject = f"acceptance-source:{run_marker}"
     document.save(safe)
 
-    multi_docx = generated / "consult-safe-multi.docx"
+    multi_docx = paths["consult_safe_multi_docx"]
     document = Document()
     document.add_heading("合成咨询多文件案例", level=1)
     document.add_paragraph("先比较客户访谈证据，再选择产品定位和交付优先级。")
     document.core_properties.subject = f"acceptance-source:{run_marker}-multi-docx"
     document.save(multi_docx)
 
-    gated = generated / "合成咨询隐私门禁样本.docx"
+    gated = paths["consult_gate_docx"]
     document = Document()
     document.add_heading("个人商业咨询记录", level=1)
     document.add_paragraph("客户姓名：林晓")
@@ -459,37 +486,37 @@ def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
     document.add_paragraph("邮箱：linxiao@example.com")
     document.add_paragraph("林晓通过客户访谈调整产品定位和交付方式。")
     document.save(gated)
-    safe_pdf = generated / "consult-safe.pdf"
+    safe_pdf = paths["consult_safe_pdf"]
     _write_simple_text_pdf(
         safe_pdf,
         "A business consultant validates customer problems before changing product positioning.",
         source_marker=f"{run_marker}-safe-pdf",
     )
-    safe_pdf_two = generated / "consult-safe-two.pdf"
+    safe_pdf_two = paths["consult_safe_pdf_two"]
     _write_simple_text_pdf(
         safe_pdf_two,
         "A commercial advisor compares interview evidence before improving delivery and pricing.",
         source_marker=f"{run_marker}-safe-pdf-two",
     )
-    multi_pdf_one = generated / "consult-safe-multi-one.pdf"
+    multi_pdf_one = paths["consult_safe_multi_pdf_one"]
     _write_simple_text_pdf(
         multi_pdf_one,
         "A business consultant tests a positioning hypothesis with customer evidence.",
         source_marker=f"{run_marker}-multi-pdf-one",
     )
-    multi_pdf_two = generated / "consult-safe-multi-two.pdf"
+    multi_pdf_two = paths["consult_safe_multi_pdf_two"]
     _write_simple_text_pdf(
         multi_pdf_two,
         "A business consultant improves delivery after comparing client feedback.",
         source_marker=f"{run_marker}-multi-pdf-two",
     )
-    multi_pdf_three = generated / "consult-safe-multi-three.pdf"
+    multi_pdf_three = paths["consult_safe_multi_pdf_three"]
     _write_simple_text_pdf(
         multi_pdf_three,
         "A business consultant reviews pricing assumptions with interview evidence.",
         source_marker=f"{run_marker}-multi-pdf-three",
     )
-    xiaobot_one = generated / "xiaobot-01.md"
+    xiaobot_one = paths["xiaobot_01"]
     xiaobot_one.write_text(
         """# 受控小报童验收
 
@@ -504,7 +531,7 @@ def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
 """,
         encoding="utf-8",
     )
-    xiaobot_two = generated / "xiaobot-02.md"
+    xiaobot_two = paths["xiaobot_02"]
     xiaobot_two.write_text(
         """# 受控小报童边界验收
 
@@ -519,7 +546,7 @@ def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
 """,
         encoding="utf-8",
     )
-    xiaobot_batch = generated / "xiaobot-batch-submission.md"
+    xiaobot_batch = paths["xiaobot_batch_submission"]
     xiaobot_batch.write_text(
         "\n\n".join(
             f"# 受控批量帖子 {index}\n"
@@ -528,7 +555,7 @@ def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
         ),
         encoding="utf-8",
     )
-    catalog = generated / "course-route-catalog.xlsx"
+    catalog = paths["course_route_catalog_synthetic"]
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "课程目录"
@@ -586,14 +613,14 @@ def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
     )
     workbook.save(catalog)
     workbook.close()
-    lead = generated / "lead-synthetic.md"
+    lead = paths["lead_synthetic"]
     lead.write_text(
         "# 受控资料钩子验收\n\n"
         "先通过客户访谈识别高频问题，再验证产品定位。\n\n"
         "联系邮箱：test@example.com  https://example.com/lead\n",
         encoding="utf-8",
     )
-    lead_toc = generated / "lead-toc-synthetic.md"
+    lead_toc = paths["lead_toc_synthetic"]
     lead_toc.write_text(
         """# 受控资料目录验收
 
@@ -609,7 +636,7 @@ def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
 """,
         encoding="utf-8",
     )
-    book_toc = generated / "book-toc-synthetic.md"
+    book_toc = paths["book_toc_synthetic"]
     book_toc.write_text(
         """# 受控书籍目录验收
 
@@ -625,7 +652,7 @@ def _generate_consultation_docx(case_root: Path) -> dict[str, Path]:
 """,
         encoding="utf-8",
     )
-    course = generated / "course-synthetic.md"
+    course = paths["course_synthetic"]
     course.write_text(
         """```yaml
 record_type: course
@@ -649,7 +676,7 @@ official_url: https://example.com/acceptance/validation
 """,
         encoding="utf-8",
     )
-    route = generated / "route-synthetic.md"
+    route = paths["route_synthetic"]
     route.write_text(
         """```yaml
 record_type: route
@@ -668,31 +695,12 @@ stages:
 """,
         encoding="utf-8",
     )
-    raw = generated / "raw-synthetic.md"
+    raw = paths["raw_synthetic"]
     raw.write_text(
         "# 受控原样上传验收\n\n保留业务正文，清理由知识库上传选项统一执行。\n",
         encoding="utf-8",
     )
-    return {
-        "consult_safe_docx": safe,
-        "consult_safe_multi_docx": multi_docx,
-        "consult_gate_docx": gated,
-        "consult_safe_pdf": safe_pdf,
-        "consult_safe_pdf_two": safe_pdf_two,
-        "consult_safe_multi_pdf_one": multi_pdf_one,
-        "consult_safe_multi_pdf_two": multi_pdf_two,
-        "consult_safe_multi_pdf_three": multi_pdf_three,
-        "xiaobot_01": xiaobot_one,
-        "xiaobot_02": xiaobot_two,
-        "xiaobot_batch_submission": xiaobot_batch,
-        "course_route_catalog_synthetic": catalog,
-        "lead_synthetic": lead,
-        "lead_toc_synthetic": lead_toc,
-        "book_toc_synthetic": book_toc,
-        "course_synthetic": course,
-        "route_synthetic": route,
-        "raw_synthetic": raw,
-    }
+    return paths
 
 
 def _parse_sse(
@@ -792,7 +800,9 @@ class _ManifestProcessLock:
 
 
 class AcceptanceRunner:
-    def __init__(self, *, base_url: str, input_root: Path, manifest_path: Path) -> None:
+    def __init__(
+        self, *, base_url: str, input_root: Path, manifest_path: Path, generate_inputs: bool = False
+    ) -> None:
         settings = get_settings()
         self.settings = settings
         self.input_root = input_root
@@ -804,6 +814,11 @@ class AcceptanceRunner:
         self._closed = False
         try:
             target_identity = _target_identity(base_url)
+            self.generated_paths = (
+                _generate_consultation_docx(input_root, resume=manifest_path.exists())
+                if generate_inputs
+                else {}
+            )
             input_fingerprint = _input_inventory_fingerprint(input_root)
             existing = self._load_manifest_if_present(
                 target_identity=target_identity,
@@ -1826,22 +1841,21 @@ def _acceptance_case_specs() -> dict[str, dict[str, Any]]:
 
 def main() -> int:
     args = build_parser().parse_args()
-    generated = _generate_consultation_docx(args.input_root)
     specs = _acceptance_case_specs()
-    paths = {
-        case_id: _single_input(args.input_root, case_id)
-        for case_id in CASE_SPECS
-        if case_id not in generated
-    }
-    paths.update(generated)
-
     runner = AcceptanceRunner(
         base_url=args.base_url,
         input_root=args.input_root,
         manifest_path=args.manifest_path,
+        generate_inputs=True,
     )
     report: dict[str, Any] = runner.report
     try:
+        paths = {
+            case_id: _single_input(args.input_root, case_id)
+            for case_id in CASE_SPECS
+            if case_id not in runner.generated_paths
+        }
+        paths.update(runner.generated_paths)
         for case_id, spec in specs.items():
             try:
                 runner.run_case(case_id, paths[case_id], spec)

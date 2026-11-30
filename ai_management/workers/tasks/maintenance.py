@@ -12,6 +12,7 @@ from knowledge_cleaner.dify import DifyKnowledgeClient
 
 from ...cache import cache
 from ...cleaning import maintain_conversion_markdown_artifacts
+from ...cleaning_operations import mark_business_applied
 from ...config import get_settings
 from ...context import messages_after_summary
 from ...courses import rebuild_snapshot
@@ -43,7 +44,7 @@ from ...services.bailian_cleanup import (
     clear_successful_bailian_file_tasks,
     ensure_bailian_cleanup_tasks,
 )
-from ...services.observability.events import record_event
+from ...services.observability.events import record_event, safe_exception_message
 from ..celery_app import celery_app
 from .cleaning import (
     _finish_batch,
@@ -724,6 +725,42 @@ def _cleanup_history() -> None:
         session.commit()
 
 
+def _delete_dify_business_conversation(task: ExternalDeletionTask) -> None:
+    client = DifyAppClient(
+        settings.dify_url, settings.dify_business_app_api_key, timeout_seconds=30
+    )
+    client.delete_conversation(task.external_id, str(task.payload.get("user") or ""))
+
+
+@celery_app.task(bind=True, name="ai_management.delete_dify_business_conversation", max_retries=None)
+def delete_dify_business_conversation(self, external_id: str) -> None:
+    with SessionLocal() as session:
+        task = session.scalar(
+            select(ExternalDeletionTask)
+            .where(
+                ExternalDeletionTask.kind == "dify_conversation",
+                ExternalDeletionTask.external_id == external_id,
+                ExternalDeletionTask.next_attempt_at <= datetime.now(timezone.utc),
+            )
+            .with_for_update()
+        )
+        if task is None or task.payload.get("state") == "manual_intervention_required":
+            return
+        try:
+            _delete_dify_business_conversation(task)
+        except Exception as exc:
+            _record_external_deletion_failure(
+                task, safe_exception_message(exc, limit=1000), delay=timedelta(minutes=1)
+            )
+            retry = task.payload.get("state") != "manual_intervention_required"
+            session.commit()
+            if retry:
+                raise self.retry(countdown=65) from exc
+        else:
+            session.delete(task)
+            session.commit()
+
+
 def _retry_external_deletions() -> None:
     with SessionLocal() as session:
         _reconcile_model_cleanup_work(session)
@@ -731,10 +768,18 @@ def _retry_external_deletions() -> None:
         for task in tasks:
             try:
                 if task.kind == "dify_conversation":
-                    client = DifyAppClient(settings.dify_url, settings.dify_business_app_api_key)
-                    client.delete_conversation(
-                        task.external_id, str(task.payload.get("user") or "")
+                    current = session.scalar(
+                        select(ExternalDeletionTask)
+                        .where(
+                            ExternalDeletionTask.id == task.id,
+                            ExternalDeletionTask.next_attempt_at <= datetime.now(timezone.utc),
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
                     )
+                    if current is None:
+                        continue
+                    _delete_dify_business_conversation(current)
                 elif task.kind == "dify_tool_conversation":
                     tool_kind = str((task.payload or {}).get("kind") or "")
                     if tool_kind not in {"moments", "writing"}:
@@ -756,7 +801,19 @@ def _retry_external_deletions() -> None:
                         timeout=60,
                     )
                     try:
-                        if not _remove_or_disable_document(knowledge, task.external_id):
+                        operation_id = task.payload.get("publication_operation_id")
+                        if operation_id:
+                            knowledge.delete_document(task.external_id)
+                            operation = session.get(CleaningOperation, operation_id)
+                            if (
+                                operation is not None
+                                and operation.kind == "dify_document_create"
+                                and operation.provider_resource_id == task.external_id
+                                and operation.resolution == "publication_cleanup_pending"
+                            ):
+                                operation.resolution = "publication_compensated"
+                                mark_business_applied(session, operation)
+                        elif not _remove_or_disable_document(knowledge, task.external_id):
                             raise RuntimeError("Dify文档删除和停用仍然失败")
                     finally:
                         knowledge.close()

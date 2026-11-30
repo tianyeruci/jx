@@ -392,6 +392,29 @@ def prepare_operation(
             return session.get(CleaningOperation, ticket.id) or ticket
         return ticket
 
+    confirmed_dify_compensation = False
+    if kind == "dify_document_create":
+        latest = session.scalar(
+            select(CleaningOperation)
+            .where(
+                CleaningOperation.kind == kind,
+                CleaningOperation.owner_type == owner_type,
+                CleaningOperation.owner_id == owner_id,
+                CleaningOperation.batch_id == batch_id,
+                CleaningOperation.request_fingerprint == request_fingerprint,
+                CleaningOperation.ordinal == ordinal,
+            )
+            .order_by(CleaningOperation.generation.desc())
+            .limit(1)
+        )
+        if latest is not None and latest.resolution == "publication_cleanup_pending":
+            raise LegacyReconciliationRequired("DIFY_PUBLICATION_CLEANUP_PENDING")
+        if latest is not None and latest.resolution == "publication_compensated":
+            generation = latest.generation + 1
+            confirmed_dify_compensation = True
+        elif latest is not None and latest.generation > 0:
+            generation = latest.generation
+
     if guard is not None and generation == 0:
         prepared_ticket = session.scalar(
             select(CleaningOperation)
@@ -432,7 +455,7 @@ def prepare_operation(
         # audit source.  Once its exact next-generation ticket exists, the
         # normal worker must consume that ticket instead of returning the
         # settled source row and silently skipping the authorized retry.
-        if generation == 0 and existing.state == "settled_absent":
+        if existing.state == "settled_absent":
             ticket = session.scalar(
                 select(CleaningOperation)
                 .where(
@@ -452,7 +475,7 @@ def prepare_operation(
                 raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_SCOPE_MISMATCH")
             return refresh_prepared_ticket(ticket)
         return refresh_prepared_ticket(existing)
-    if guard is not None and generation >= 1:
+    if guard is not None and generation >= 1 and not confirmed_dify_compensation:
         raise LegacyReconciliationRequired("EXACT_PREPARED_OPERATION_TICKET_REQUIRED")
     unresolved = session.scalar(
         select(CleaningOperation.id).where(
@@ -471,7 +494,7 @@ def prepare_operation(
             CleaningOperation.state == "settled_absent",
         )
     )
-    if settled_source is not None:
+    if settled_source is not None and not confirmed_dify_compensation:
         prepared_ticket = session.scalar(
             select(CleaningOperation)
             .where(
