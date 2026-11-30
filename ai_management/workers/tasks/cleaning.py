@@ -211,10 +211,14 @@ def _publication_receipt(session, owner_type, owner_id, batch_id, document_id):
         )
         .order_by(CleaningOperation.generation.desc())
         .limit(1)
+        .execution_options(populate_existing=True)
     )
 
 
 def _compensate_publication_receipt(session, operation, client, *, replace_applied=False) -> bool:
+    remote_id = operation.provider_resource_id
+    if operation.state != "succeeded" or not remote_id:
+        raise RuntimeError("Dify 发布补偿缺少确切的远端文档凭据")
     if operation.resolution == "publication_compensated":
         return True
     if (
@@ -228,12 +232,10 @@ def _compensate_publication_receipt(session, operation, client, *, replace_appli
     try:
         # A disabled document still exists under the same provider marker.
         # Require definitive deletion before allowing another generation.
-        client.delete_document(operation.provider_resource_id)
+        client.delete_document(remote_id)
     except Exception:
         logger.exception("Dify publication compensation requires retry")
-        cleanup = _ensure_document_cleanup_task(
-            session, operation.provider_resource_id, client.dataset_id
-        )
+        cleanup = _ensure_document_cleanup_task(session, remote_id, client.dataset_id)
         cleanup.payload = {**(cleanup.payload or {}), "publication_operation_id": operation.id}
         cleanup.last_error = "发布补偿删除尚未确认"
         session.commit()
@@ -616,7 +618,6 @@ def _publish_document(
     replaced_activity_document_ids: list[str] = []
     previous_activity_document_id = ""
     previous_activity_batch_id = ""
-    operation = None
     try:
         client = _knowledge_client(batch)
         row.status = "processing"
@@ -943,8 +944,12 @@ def _publish_document(
         session.rollback()
         if row.status == "succeeded":
             return True
-        if client and created_remote_id and operation is not None:
-            _compensate_publication_receipt(session, operation, client)
+        if client and created_remote_id:
+            receipt = _publication_receipt(
+                session, "cleaning_document", row.id, batch.id, created_remote_id
+            )
+            if receipt is not None:
+                _compensate_publication_receipt(session, receipt, client)
         if batch.strategy_code == "recent_activity" and previous_activity_document_id:
             row.dify_document_id = previous_activity_document_id
             row.dify_batch_id = previous_activity_batch_id or None
