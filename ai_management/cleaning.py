@@ -117,7 +117,7 @@ def is_batch_active(session: Session, batch: CleaningBatch) -> bool:
         return True
     file_terminal = {"succeeded", "excluded", "review_required", "failed", "mixed"}
     document_terminal = {"succeeded", "excluded", "review_required", "failed"}
-    shard_terminal = {"succeeded", "failed"}
+    shard_terminal = {"succeeded", "failed", "excluded"}
     if (
         session.scalar(
             select(CleaningFile.id).where(

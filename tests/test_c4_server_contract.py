@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,13 @@ from ai_management.cleaning_operations import (
     acceptance_run_snapshot,
     prepare_operation,
 )
-from ai_management.models import CleaningBatch, CleaningFile, CleaningOperation
+from ai_management.errors import ServiceError
+from ai_management.models import (
+    CleaningBatch,
+    CleaningFile,
+    CleaningOperation,
+    DifyPublicationShard,
+)
 
 
 def test_server_owned_run_snapshot_is_strict_and_private(service_db):
@@ -225,4 +232,55 @@ def test_reopen_rejects_when_active_capacity_is_full(service_db, monkeypatch):
             lambda: type("S", (), {"max_active_cleaning_batches": 1})(),
         )
         with pytest.raises(Exception, match="容量不足"):
+            _assert_reopen_capacity(session, target.id)
+
+
+@pytest.mark.parametrize(
+    ("shard_status", "occupies_slot"),
+    [("excluded", False), ("shard_pending", True), ("shard_indexing", True), ("unknown", True)],
+)
+def test_publication_shard_state_controls_batch_capacity(
+    service_db, monkeypatch, shard_status, occupies_slot
+):
+    monkeypatch.setattr(
+        "ai_management.cleaning.get_settings",
+        lambda: SimpleNamespace(max_active_cleaning_batches=1),
+    )
+    with service_db() as session:
+        existing = CleaningBatch(
+            strategy_code="zsxq_post", knowledge_base_code="general", status="completed"
+        )
+        target = CleaningBatch(
+            strategy_code="zsxq_post", knowledge_base_code="general", status="completed"
+        )
+        session.add_all([existing, target])
+        session.flush()
+        source = CleaningFile(
+            batch_id=existing.id,
+            original_filename="sample.md",
+            storage_filename="sample.md",
+            extension=".md",
+            source_sha256="a" * 64,
+            size_bytes=1,
+            status="excluded",
+        )
+        session.add(source)
+        session.flush()
+        session.add(
+            DifyPublicationShard(
+                file_id=source.id,
+                shard_index=1,
+                status=shard_status,
+                content_sha256="b" * 64,
+                markdown="Synthetic post",
+            )
+        )
+        session.commit()
+
+        assert is_batch_active(session, existing) is occupies_slot
+        if occupies_slot:
+            with pytest.raises(ServiceError) as exc:
+                _assert_reopen_capacity(session, target.id)
+            assert exc.value.status_code == 429
+        else:
             _assert_reopen_capacity(session, target.id)
