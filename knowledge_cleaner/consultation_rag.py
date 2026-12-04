@@ -199,9 +199,15 @@ def validate_consultation_rag_response(
         if not {"background", "problem"}.issubset(evidence_by_kind):
             raise ValueError(f"咨询案例{index}缺少background或problem证据")
         for evidence in case.evidence:
-            if evidence.source_block_ids and not set(evidence.source_block_ids) <= set(source_blocks):
+            cited_ids = set(evidence.source_block_ids)
+            if cited_ids and not cited_ids <= set(source_blocks):
                 raise ValueError(f"咨询案例{index}存在未知来源块引用")
-            if not evidence_quote_matches(evidence.quote, source):
+            quote_source = (
+                "\n\n".join(str(block) for key, block in source_blocks.items() if key in cited_ids)
+                if cited_ids
+                else source
+            )
+            if not evidence_quote_matches(evidence.quote, quote_source):
                 raise ValueError(f"咨询案例{index}存在无法回溯的证据引用")
         advice_quotes = {
             item.quote.strip() for item in case.evidence if item.kind == "advice"

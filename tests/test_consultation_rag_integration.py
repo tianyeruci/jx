@@ -246,3 +246,21 @@ def test_repair_hint_for_empty_consultation_background_after_fact_filter():
     assert "relevant_background" in hint
     assert "kind=background" in hint
     assert "redacted" not in hint
+
+
+def test_consultation_rag_rejects_real_quote_from_wrong_block():
+    payload = _payload()
+    payload["cases"][0]["evidence"][1]["source_block_ids"] = ["b0001"]
+    blocks = {
+        "b0001": payload["cases"][0]["evidence"][0]["quote"],
+        "b0002": payload["cases"][0]["evidence"][1]["quote"],
+        "b0003": payload["cases"][0]["evidence"][2]["quote"],
+    }
+    try:
+        validate_consultation_rag_response(payload, source_blocks=blocks)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("A quote may not be anchored to a different block")
+    payload["cases"][0]["evidence"][1]["source_block_ids"] = ["b0002"]
+    assert validate_consultation_rag_response(payload, source_blocks=blocks).cases

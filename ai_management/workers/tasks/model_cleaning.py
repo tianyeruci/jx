@@ -788,7 +788,7 @@ def _model_contract_retry_hint(exc: Exception) -> str:
             )
     if "无法回溯的证据引用" in message:
         return (
-            "evidence.quote 必须逐字取自输入 blocks，不能填总结句。"
+            "逐条核对 evidence：quote 必须来自 source_block_ids 声明的原文段落，不能填总结句。"
             "没有可定位的背景和问题原文，不输出该案例；不要补写原文中不存在的引文。"
         )
     if "完整覆盖" in message:

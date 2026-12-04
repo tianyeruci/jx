@@ -270,7 +270,9 @@ problem_category 只能使用：流量与引流、私域与转化、产品设计
 定价与销售、交付与用户筛选、内容与表达、社群与留存、执行与增长节奏、其他商业问题。
 case_stage 只能使用：从0到1探索、已有基础未闭环、初步验证待优化、已验证待放大、
 放大后的交付或效率优化、不明确。evidence 的 kind 只能是 background、problem、advice，
-quote 必须能在输入来源块中逐字回溯；每个案例至少有 background 和 problem 证据。
+每条 evidence 先选输入中真实存在的 source_block_ids，再把对应块的原话逐字复制到 quote；
+不要把摘要当作引文，也不要把原话标到无关段落。没有原文支撑就不要生成该条。
+每个案例至少有 background 和 problem 证据。
 relevant_background/problem_signals 只能写已发生事实，不能把建议、计划或预计结果当事实。
 retrieval_queries 必须是 3~6 条简体中文用户自然问法，不得输出英文或新增输入不存在的事实。
 模型失败、契约失败或证据校验失败由服务端走整份脱敏源文档兜底；隐私、空正文和明确排除不得自动兜底。
