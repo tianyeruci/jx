@@ -751,6 +751,15 @@ def _model_contract_retry_hint(exc: Exception) -> str:
 
     message = str(exc)
     entries = _validation_error_entries(exc)
+    if any(
+        entry["code"] == "too_short"
+        and entry["path"].startswith("cases.")
+        and entry["path"].endswith(".relevant_background")
+        for entry in entries
+    ):
+        return (
+            "先从输入来源块逐字选出能证明本案例已发生事实的背景原文，填入 kind=background 的证据并引用相应块；再据此填写 relevant_background。建议、计划和预期不能充当背景。若原文没有本案例的事实背景和问题证据，就不要输出该案例；不得捏造或借用其他案例的背景，并重新核对所有引文。"
+        )
     if "risks_or_limits" in message and any(
         entry["code"] == "fact_state_mismatch" for entry in entries
     ):

@@ -233,3 +233,16 @@ def test_model_worker_renders_case_and_maps_existing_topic_field():
     assert document.metadata_json["topic"] == "战略与商业模式"
     assert document.metadata_json["case_id"].endswith("_c01")
     assert "<<<DIFY_CHILD>>>" not in document.cleaned_markdown
+
+
+def test_repair_hint_for_empty_consultation_background_after_fact_filter():
+    from ai_management.workers.tasks.model_cleaning import _model_contract_retry_hint
+
+    class SafeValidationError(ValueError):
+        def errors(self):
+            return [{"loc": ("cases", 1, "relevant_background"), "type": "too_short"}]
+
+    hint = _model_contract_retry_hint(SafeValidationError("redacted"))
+    assert "relevant_background" in hint
+    assert "kind=background" in hint
+    assert "redacted" not in hint
