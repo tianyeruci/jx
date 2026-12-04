@@ -225,11 +225,12 @@ class DifyKnowledgeClient:
         if not batch and not document_id:
             raise ValueError("等待Dify索引必须提供batch或document id")
         deadline = time.monotonic() + timeout_seconds
-        while time.monotonic() < deadline:
-            data: dict[str, Any]
+        retry_available = True
+
+        def read_status() -> dict[str, Any]:
             if document_id:
                 try:
-                    data = self.get_document(document_id)
+                    return self.get_document(document_id)
                 except httpx.HTTPStatusError as exc:
                     # Retain the former batch path as a compatibility
                     # fallback only for an initial document lookup 404.  Any
@@ -237,13 +238,24 @@ class DifyKnowledgeClient:
                     # original HTTP error semantics.
                     if exc.response.status_code != 404 or not batch:
                         raise
-                    data = self._request(
-                        "GET", f"datasets/{self.dataset_id}/documents/{batch}/indexing-status"
-                    )
-            else:
-                data = self._request(
-                    "GET", f"datasets/{self.dataset_id}/documents/{batch}/indexing-status"
-                )
+            return self._request(
+                "GET", f"datasets/{self.dataset_id}/documents/{batch}/indexing-status"
+            )
+
+        while time.monotonic() < deadline:
+            try:
+                data = read_status()
+            except (httpx.ReadError, httpx.RemoteProtocolError):
+                # Retry only the status read for the same document. Never create again
+                # here; a second interruption goes through existing failure handling.
+                if not retry_available:
+                    raise
+                retry_available = False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(interval, remaining))
+                continue
             entries = data.get("data") or []
             if isinstance(entries, dict):
                 entries = [entries]

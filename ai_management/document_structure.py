@@ -161,4 +161,88 @@ def remove_reliable_toc(markdown: str) -> TocRemovalResult:
     )
 
 
+_OCR_BOOK_PAGE = re.compile(r"^\s*<!--\s*page:(\d+)\s*-->\s*$")
+_OCR_BOOK_ENTRY = re.compile(r"^(?:\d{2}\s*\D|\d{1,2}[）)])")
+_OCR_BOOK_PAGE_NUMBER = re.compile(r"^[.．·…_—-]+\s*\d{1,5}\s*$")
+_OCR_BOOK_SUFFIX = re.compile(r"[.．·…_—-]+\s*\d{0,5}\s*$")
+
+
+def remove_ocr_book_toc(original: TocRemovalResult) -> TocRemovalResult:
+    """Recover an independently corroborated OCR-only first-page contents block."""
+    if not original.detected or not original.needs_review:
+        return original
+    lines = original.markdown.splitlines()
+    boundaries = [
+        (index, int(match.group(1)))
+        for index, line in enumerate(lines)
+        if (match := _OCR_BOOK_PAGE.fullmatch(line))
+    ]
+    if len(boundaries) < 2 or [item[1] for item in boundaries[:2]] != [1, 2]:
+        return original
+    first, second = boundaries[0][0], boundaries[1][0]
+    first_page = lines[first + 1 : second]
+    markers = [
+        i for i, line in enumerate(first_page) if _normalized_heading(line) in {"目", "目录"}
+    ]
+    if len(markers) != 1 or not 1 <= markers[0] <= 6:
+        return original
+    marker = first + 1 + markers[0]
+    if not any(line.strip() for line in lines[first + 1 : marker]):
+        return original
+
+    body_positions: dict[str, list[int]] = {}
+    for i, line in enumerate(lines[second + 1 :], start=second + 1):
+        line = line.strip()
+        if 3 <= len(line) <= 80 and _OCR_BOOK_ENTRY.match(line):
+            body_positions.setdefault(_normalized_heading(line), []).append(i)
+
+    observed: list[tuple[str, int]] = []
+    matches: list[tuple[str, int]] = []
+    prev_is_pending = False
+    for raw in lines[marker + 1 : second]:
+        line = raw.strip()
+        if not line:
+            continue
+        if _OCR_BOOK_PAGE_NUMBER.fullmatch(line) and prev_is_pending:
+            prev_is_pending = False
+            continue
+        if len(line) > 86 or not _OCR_BOOK_ENTRY.match(line):
+            return original
+        page_number = re.search(r"[.．·…_—-]+\s*(\d{1,5})\s*$", line)
+        title = _OCR_BOOK_SUFFIX.sub("", line).strip()
+        positions = body_positions.get(_normalized_heading(title), [])
+        if prev_is_pending:
+            return original
+        if page_number:
+            observed.append((title, int(page_number.group(1))))
+        else:
+            # Allow a page number fragmented onto its own line only when
+            # the preceding numbered title is independently corroborated.
+            if len(positions) != 1:
+                return original
+            prev_is_pending = True
+        if len(positions) == 1:
+            matches.append((title, positions[0]))
+    pages = [page for _, page in observed]
+    ranks = [rank for _, rank in matches]
+    if (
+        prev_is_pending
+        or len(set(pages)) < 3
+        or pages != sorted(pages)
+        or len(matches) < 5
+        or len({rank for rank in ranks}) != len(ranks)
+        or ranks != sorted(ranks)
+        or sum(bool(re.match(r"^\d{2}\s*\D", title)) for title, _ in matches) < 3
+    ):
+        return original
+    kept = lines[:marker] + lines[second:]
+    return TocRemovalResult(
+        markdown="\n".join(kept).strip(),
+        detected=True,
+        needs_review=False,
+        headings=[title for title, _ in matches],
+        warnings=[],
+    )
+
+
 __all__ = ["TocRemovalResult", "remove_reliable_toc"]

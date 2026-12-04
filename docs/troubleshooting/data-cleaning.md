@@ -671,3 +671,11 @@
 - 预防：验收报告至少分列“任务模式与候选数”“本地文档终态与 Dify ID”“远端索引/Metadata 全量回读”“文档拆分差异”；保留脱敏报告，不输出正文、Token、真实用户 ID 或受保护映射。
 - 证据：[`full_remote_metadata_parity.safe.json`](../../var/reports/20260820-qwen-activity/full_remote_metadata_parity.safe.json)、`ai_management/model_cleaning.py`、`ai_management/workers/tasks/model_cleaning.py`。
 - 最后验证：2026-08-20。
+
+## DATA-052：价格预检、历史占位与清洗成功分开判断
+
+- 触发：批次看似结束却不能再收新文件，或未入库的原文件被判为重复；模型看似回错但无发送时间。
+- 查证：查模型操作发送时间和计费状态、价格快照、批次子项终态及 Dify 远端文档引用。价格过期导致发送前拒绝，与模型返回格式或账户余额不同。
+- 处理：刷新实际运行价格配置，保持预算；已终结且未发送、未占费用、无外部资源的实时请求不占批次容量，不删历史。只有通用库旧条目确认没有远端或在途发布才允许再次处理。不忽略在途、扣费或未知结果。
+- 验证：`tests/test_ys_cleaning_core.py`；验收最终以 Dify 索引和读回为准。不要用历史重复上传或删库来证明修复完成。
+- 最后验证：2026-12-04，本地回归和 YS 脱敏基线。

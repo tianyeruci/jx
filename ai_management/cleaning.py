@@ -183,7 +183,18 @@ def is_batch_active(session: Session, batch: CleaningBatch) -> bool:
                 CleaningOperation.batch_id == batch.id,
                 CleaningOperation.kind != "legacy_owner_guard",
                 (
-                    (CleaningOperation.state.in_(("prepared", "sending", "unknown")))
+                    CleaningOperation.state.in_(("sending", "unknown"))
+                    | (
+                        (CleaningOperation.state == "prepared")
+                        # Every batch/task/child above is terminal. An unsent, unreserved
+                        # realtime ticket alone is not work and must not consume a slot.
+                        & ~(
+                            (CleaningOperation.kind == "bailian_realtime_call")
+                            & CleaningOperation.sent_at.is_(None)
+                            & (CleaningOperation.cost_state == "none")
+                            & CleaningOperation.provider_resource_id.is_(None)
+                        )
+                    )
                     | (CleaningOperation.cost_state == "held")
                     | (
                         (CleaningOperation.state == "succeeded")
@@ -195,7 +206,8 @@ def is_batch_active(session: Session, batch: CleaningBatch) -> bool:
                             CleaningOperation.owner_type == "cleaning_document",
                             CleaningOperation.owner_id == CleaningDocument.id,
                             CleaningOperation.batch_id == CleaningFile.batch_id,
-                            CleaningOperation.provider_resource_id == CleaningDocument.dify_document_id,
+                            CleaningOperation.provider_resource_id
+                            == CleaningDocument.dify_document_id,
                             CleaningDocument.status == "succeeded",
                         )
                         .exists()
@@ -248,6 +260,8 @@ def review_policy_snapshot(strategy_code: str) -> dict[str, Any]:
         # but no new batch may silently publish source Markdown as a fallback.
         "source_markdown_fallback_enabled": False,
         "min_chars": settings.cleaning_review_min_chars if enabled else 0,
+        "length_is_advisory": enabled,
+        "post_contract_retry_enabled": enabled,
         "force_review": enabled
         and strategy_code
         in _review_force_strategy_codes(settings.cleaning_review_force_strategies),
@@ -332,7 +346,11 @@ def content_review_reason(
     if bool(policy.get("force_review")):
         return "CONFIG_REVIEW_REQUIRED", "服务端清洗策略配置要求人工复核"
     minimum = max(0, int(policy.get("min_chars") or 0))
-    if minimum and content_char_count(markdown) < minimum:
+    if (
+        minimum
+        and not policy.get("length_is_advisory", False)
+        and content_char_count(markdown) < minimum
+    ):
         return "CONTENT_TOO_SHORT", f"最终正文少于 {minimum} 字"
     return None
 
@@ -566,6 +584,7 @@ def _conversion_audit(result: Any) -> dict[str, Any]:
 _PDF_HARD_BLOCK_PREFIXES = (
     "PDF读取失败",
     "PDF_TYPE_REVIEW_REQUIRED",
+    "BOOK_OCR_INCOMPLETE",
     "OCR_PAGE_LIMIT_REVIEW",
     "PDF缺少可用文字层",
     "OCR执行失败",
@@ -598,12 +617,18 @@ def _is_pdf_table_warning(value: Any) -> bool:
     return text.startswith("table_review:") or text.startswith("table_") or "表格" in text
 
 
-def _read_pdf_markdown(path: Path, *, diagnostics: dict[str, Any] | None = None) -> str:
+def _read_pdf_markdown(
+    path: Path,
+    *,
+    diagnostics: dict[str, Any] | None = None,
+    allow_mixed_book_ocr: bool = False,
+) -> str:
     from knowledge_cleaner.pdf_convert import convert_pdf
 
     settings = get_settings()
     result = convert_pdf(
         path,
+        allow_mixed_book_ocr=allow_mixed_book_ocr,
         enable_ocr=settings.pdf_ocr_enabled,
         ocr_backend_name=settings.pdf_ocr_backend,
         ocr_max_pages=settings.pdf_ocr_max_pages,
@@ -748,10 +773,12 @@ def _load_markdown_like(
     *,
     diagnostics: dict[str, Any] | None = None,
     clean_tables: bool = True,
+    allow_mixed_book_ocr: bool = False,
 ) -> tuple[str, str]:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
-        markdown = _read_pdf_markdown(path, diagnostics=diagnostics)
+        kwargs = {"allow_mixed_book_ocr": True} if allow_mixed_book_ocr else {}
+        markdown = _read_pdf_markdown(path, diagnostics=diagnostics, **kwargs)
     else:
         markdown = _read_text_markdown(path, suffix)
     if clean_tables:
@@ -1333,11 +1360,15 @@ class BookStrategy:
     )
 
     def clean(self, file_path: Path, original_filename: str) -> list[CleanedDocument]:
-        from .document_structure import remove_reliable_toc
+        from .document_structure import remove_ocr_book_toc, remove_reliable_toc
 
         conversion: dict[str, Any] = {}
-        title, markdown = _load_markdown_like(file_path, original_filename, diagnostics=conversion)
+        title, markdown = _load_markdown_like(
+            file_path, original_filename, diagnostics=conversion, allow_mixed_book_ocr=True
+        )
         toc = remove_reliable_toc(markdown)
+        if conversion.get("ocr_used") is True:
+            toc = remove_ocr_book_toc(toc)
         markdown = toc.markdown
         parts = _split_book_markdown(markdown, get_settings().cleaning_markdown_split_bytes)
         if not parts:
@@ -2317,17 +2348,35 @@ def _preflight_local_duplicates(
                 | CleaningFile.source_name_key.in_(source_names)
                 | CleaningFile.source_name_key.is_(None)
             ),
-            CleaningFile.status.in_(
-                [
-                    "pending",
-                    "processing",
-                    "awaiting_model",
-                    "model_processing",
-                    "succeeded",
-                    "review_required",
-                    "mixed",
-                    "excluded",
-                ]
+            (
+                CleaningFile.status.in_(
+                    ("pending", "processing", "awaiting_model", "model_processing", "succeeded")
+                )
+                | (
+                    CleaningFile.status.in_(("review_required", "mixed", "excluded"))
+                    & (
+                        (CleaningBatch.knowledge_base_code != "general")
+                        | CleaningFile.documents.any(
+                            CleaningDocument.dify_document_id.is_not(None)
+                            & CleaningDocument.remote_deleted_at.is_(None)
+                        )
+                        | CleaningFile.publication_shards.any(
+                            ~DifyPublicationShard.status.in_(("succeeded", "failed", "excluded"))
+                            | (
+                                DifyPublicationShard.dify_document_id.is_not(None)
+                                & DifyPublicationShard.remote_deleted_at.is_(None)
+                            )
+                        )
+                        | select(CleaningOperation.id)
+                        .where(
+                            CleaningOperation.batch_id == CleaningBatch.id,
+                            CleaningOperation.kind == "dify_document_create",
+                            CleaningOperation.state.in_(("prepared", "sending", "unknown")),
+                        )
+                        .correlate(CleaningBatch)
+                        .exists()
+                    )
+                )
             ),
             CleaningFile.dedupe_released_at.is_(None),
             CleaningBatch.knowledge_base_code == knowledge_base_code,

@@ -30,6 +30,7 @@ from knowledge_cleaner.dify import DifyKnowledgeClient
 from ...cache import cache
 from ...cleaning_leases import LeaseHandle, LeaseLost, WorkerLease, claim_owner, fence_model_task
 from ...cleaning_operations import (
+    ModelPriceWindowError,
     acceptance_run_snapshot,
     adopt_dify_operation,
     conservative_cost,
@@ -135,7 +136,10 @@ def _model_requires_source_fallback(
     if document.status in {"failed", "review_required"}:
         return True
     audit = document.audit_json or {}
-    if audit.get("source_markdown_fallback_blocked") is True:
+    if (
+        audit.get("source_markdown_fallback_blocked") is True
+        or audit.get("validated_post_review_accepted") is True
+    ):
         return False
     model_result = audit.get("model_result") or {}
     disposition = str(model_result.get("disposition") or "").lower()
@@ -158,6 +162,9 @@ def _apply_source_markdown_fallback(
     status cannot be changed to a publishable state here.
     """
 
+    if document.error_code == "MODEL_PRICE_WINDOW_INVALID":
+        # This is an operator configuration issue, not a content review.
+        return False
     if not source_markdown.strip() or not _model_requires_source_fallback(
         document,
         strategy_code,
@@ -719,6 +726,21 @@ def _model_contract_error_message(exc: Exception) -> str:
     return f"模型契约校验失败（脱敏）: code={type(exc).__name__}"
 
 
+def _post_evidence_retry_hint(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        message = str(exc)
+        if "knowledge_unit包含来源未支持的数字或日期" in message:
+            return "删除引用来源块无法支持的数字或日期；不要用新的数字替代。"
+        if "keep_block_ids 与 drop_block_ids 必须完整覆盖来源块" in message:
+            return "每个输入来源块须恰好归入 keep_block_ids 或 drop_block_ids 一次。"
+        if any(
+            entry["code"] == "too_long" and "source_block_ids" in entry["path"]
+            for entry in _validation_error_entries(exc)
+        ):
+            return "每个知识单元最多引用 50 个来源块；保留全部必要证据，其余不要引。"
+    return ""
+
+
 def _model_contract_retry_hint(exc: Exception) -> str:
     """Return a safe, structural-only correction request for one retry.
 
@@ -755,6 +777,11 @@ def _model_contract_retry_hint(exc: Exception) -> str:
                 "customer_fact/consultant_judgment/derived_condition；derived_conditions "
                 "只能 derived_condition；risks_or_limits 只能 consultant_judgment/derived_condition。"
             )
+    if "无法回溯的证据引用" in message:
+        return (
+            "evidence.quote 必须逐字取自输入 blocks，不能填总结句。"
+            "没有可定位的背景和问题原文，不输出该案例；不要补写原文中不存在的引文。"
+        )
     if "完整覆盖" in message:
         return (
             "输入 blocks 的每一个 key 必须且只能出现一次："
@@ -1437,14 +1464,25 @@ def _apply_model_payload(
             source_blocks=request.blocks,
         )
         audit["model_result"] = result.model_dump(mode="json")
+        policy = (document.metadata_json or {}).get("_cleaning_review_policy") or {}
+        validated_soft_review = (
+            isinstance(policy, dict)
+            and policy.get("length_is_advisory") is True
+            and not policy.get("force_review")
+            and result.disposition == "review"
+            and result.reason_code == "ambiguous_evidence"
+            and result.business_relevance != "none"
+            and bool(result.keep_block_ids and result.knowledge_units)
+        )
         if result.disposition == "exclude":
             document.status = "excluded"
             document.stage = "completed"
             document.error_code = result.reason_code
             document.error_message = "模型判定不适合商业顾问知识库"
-        elif result.disposition == "review" and not _review_bypass_enabled(
-            document,
-            strategy_code,
+        elif (
+            result.disposition == "review"
+            and not validated_soft_review
+            and not _review_bypass_enabled(document, strategy_code)
         ):
             document.status = "failed"
             document.stage = "failed"
@@ -1595,6 +1633,8 @@ def _apply_model_payload(
                     apply_rendered(child, unit_title, rendered, unit_topic, unit_payload)
             elif len(rendered_units) > 1:
                 raise ValueError("模型返回多个知识单元，但当前任务没有可写入会话")
+            if validated_soft_review:
+                audit["validated_post_review_accepted"] = True
             document.audit_json = audit
     elif strategy_code == "personal_business_consultation":
         if str(payload.get("schema_version") or "") == "consultation-rag-v1":
@@ -2032,6 +2072,13 @@ def _mark_contract_failure(
     auto_fail: bool = False,
     review_on_final: bool = False,
 ) -> None:
+    if isinstance(exc, ModelPriceWindowError):
+        document.status = "failed"
+        document.stage = "failed"
+        document.error_code = "MODEL_PRICE_WINDOW_INVALID"
+        document.error_message = "清洗服务价格配置不在有效期；模型请求未发送。更新配置后可重试"
+        document.retryable = True
+        return
     error_code = (
         "MODEL_NO_RESPONSE" if isinstance(exc, ModelNoResponseError) else "MODEL_CONTRACT_INVALID"
     )
@@ -2794,21 +2841,13 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                     except Exception as original_exc:
                         contract_exc = original_exc
                         repaired = False
-                        if (
-                            batch.strategy_code == "personal_business_consultation"
-                            and isinstance(payload, dict)
-                            and str(payload.get("schema_version") or "") == "consultation-rag-v1"
-                        ):
-                            # The standalone cleaner allows one bounded
-                            # semantic repair before taking the conservative
-                            # whole-source fallback.  Keep the hint structural
-                            # and never echo the failed model payload.
-                            try:
-                                audit = dict(document.audit_json or {})
-                                audit["model_attempts"] = 2
-                                audit["model_repair_attempted"] = True
-                                document.audit_json = audit
-                                request = _request(document, batch.strategy_code)
+                        repair_hint = ""
+                        if isinstance(payload, dict):
+                            if (
+                                batch.strategy_code == "personal_business_consultation"
+                                and str(payload.get("schema_version") or "")
+                                == "consultation-rag-v1"
+                            ):
                                 repair_hint = (
                                     "只修复 consultation-rag-v1 的 JSON/证据契约；"
                                     "每个案例至少保留 background 与 problem 的可回溯原文证据，"
@@ -2816,6 +2855,21 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                     "不要改变事实、不要新增案例或人物。\n"
                                     + _model_contract_retry_hint(contract_exc)
                                 )
+                            elif batch.strategy_code in POST_STRATEGIES:
+                                policy = source_metadata.get("_cleaning_review_policy") or {}
+                                if (
+                                    isinstance(policy, dict)
+                                    and policy.get("post_contract_retry_enabled") is True
+                                ):
+                                    repair_hint = _post_evidence_retry_hint(contract_exc)
+                        if repair_hint:
+                            # One budgeted correction; do not send the rejected result.
+                            try:
+                                audit = dict(document.audit_json or {})
+                                audit["model_attempts"] = 2
+                                audit["model_repair_attempted"] = True
+                                document.audit_json = audit
+                                request = _request(document, batch.strategy_code)
                                 _store_model_review_request_context(
                                     document,
                                     request,

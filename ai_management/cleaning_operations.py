@@ -22,6 +22,10 @@ class LegacyReconciliationRequired(RuntimeError):
     """A pre-journal owner must be manually reconciled before a new send."""
 
 
+class ModelPriceWindowError(ValueError):
+    """Paid request was refused locally before any provider send."""
+
+
 @dataclass(frozen=True)
 class AdmissionResult:
     acquired: bool
@@ -635,7 +639,7 @@ def admit_operation(
         paid
         and not operation.price_effective_date <= day.isoformat() <= operation.price_valid_until
     ):
-        raise ValueError("价格快照不在有效期")
+        raise ModelPriceWindowError("价格快照不在有效期")
     _advisory_lock(session, f"daily:{day.isoformat()}")
     cost = conservative_cost(
         input_tokens=operation.input_token_ceiling,

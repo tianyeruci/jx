@@ -2714,7 +2714,8 @@ def test_realtime_post_contract_failure_skips_without_retry(
         }
 
 
-def test_realtime_post_no_response_retries_once(service_db, monkeypatch):
+@pytest.mark.parametrize("first_failure", ["no_response", "source_coverage", "unsupported_number"])
+def test_realtime_post_retries_once(service_db, monkeypatch, first_failure):
     from ai_management.workers.tasks import model_cleaning as worker
 
     with service_db() as session:
@@ -2739,9 +2740,12 @@ def test_realtime_post_no_response_retries_once(service_db, monkeypatch):
             status="awaiting_model",
             stage="model_queued",
             content_sha256="b" * 64,
-            metadata_json={"record_type": "article"},
+            metadata_json={
+                "record_type": "article",
+                "_cleaning_review_policy": {"post_contract_retry_enabled": True},
+            },
             chunking_json={},
-            audit_json={"model_blocks": {"b0001": body}},
+            audit_json={"model_blocks": {"b0001": body, "b0002": "Extra context"}},
             warnings_json=[],
             cleaned_markdown=body,
         )
@@ -2770,15 +2774,19 @@ def test_realtime_post_no_response_retries_once(service_db, monkeypatch):
     def fake_realtime_chat(_client, _request, *, model, repair_hint="", **_kwargs):
         nonlocal calls
         calls += 1
-        if calls == 1:
-            raise worker.ModelNoResponseError("模型响应为空")
+        if calls == 1 and first_failure == "no_response":
+            raise worker.ModelNoResponseError("empty")
+        if calls == 2:
+            assert bool(repair_hint) is (first_failure != "no_response")
         return (
             {
                 "disposition": "keep",
                 "business_relevance": "direct",
                 "reason_code": "business_method",
                 "keep_block_ids": ["b0001"],
-                "drop_block_ids": [],
+                "drop_block_ids": (
+                    [] if calls == 1 and first_failure == "source_coverage" else ["b0002"]
+                ),
                 "topic": "产品与客户",
                 "time_sensitive": False,
                 "confidence": 0.9,
@@ -2787,7 +2795,11 @@ def test_realtime_post_no_response_retries_once(service_db, monkeypatch):
                         "unit_id": "u001",
                         "title": "定位验证",
                         "topic": "产品与客户",
-                        "problem": "客户问题需要确认。",
+                        "problem": (
+                            "100 cases"
+                            if calls == 1 and first_failure == "unsupported_number"
+                            else "客户问题需要确认。"
+                        ),
                         "conclusion": "先访谈客户再调整定位。",
                         "reasoning": "来源给出验证顺序。",
                         "applicable_conditions": [],

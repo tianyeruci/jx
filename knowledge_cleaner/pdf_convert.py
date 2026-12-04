@@ -1384,6 +1384,7 @@ def convert_pdf(
     path: str | Path,
     *,
     consultation: bool = False,
+    allow_mixed_book_ocr: bool = False,
     enable_ocr: bool = True,
     ocr_backend_name: str = "rapidocr_onnxruntime",
     ocr_backend: OCRBackend | None = None,
@@ -1407,8 +1408,8 @@ def convert_pdf(
     cannot run the configured OCR backend, the result contains no invented
     placeholder body and is explicitly marked ``review``.  Scanned PDFs are
     limited by ``ocr_max_pages``; text-layer PDFs are not, and mixed or
-    uncertain page types are rejected for manual review rather than processed
-    by two backends.
+    uncertain page types are rejected by default. The book strategy can opt
+    into full-document OCR under the same page and quality limits.
     """
 
     source = Path(path)
@@ -1461,6 +1462,16 @@ def convert_pdf(
     consultation_image_ocr = consultation and any(
         page.image_count > 0 for page in pypdf_pages
     )
+    mixed_book_ocr = (
+        allow_mixed_book_ocr
+        and not consultation
+        and pdf_type == "review"
+        and any(page.image_count > 0 for page in pypdf_pages)
+        and any(page.text_characters >= 40 for page in pypdf_pages)
+    )
+    if mixed_book_ocr:
+        pdf_type = "scan"
+        quality_flags.append("pdf_mixed_book_ocr")
     if consultation_image_ocr:
         # Consultation images are part of the privacy boundary.  Route the
         # complete file through the configured OCR path so names or contact
@@ -1615,6 +1626,12 @@ def convert_pdf(
             backend_name = "pypdf"
             review_reasons.append(f"pdfplumber提取失败，已使用pypdf保底:{type(exc).__name__}")
 
+    if mixed_book_ocr and ocr_used:
+        expected_pages = set(range(1, len(reader.pages) + 1))
+        readable_pages = {page.page_number for page in pages if page.markdown.strip()}
+        if len(pages) != len(expected_pages) or readable_pages != expected_pages:
+            quality_flags.append("book_ocr_incomplete")
+            review_reasons.append("BOOK_OCR_INCOMPLETE:书籍OCR未覆盖每一页，未发布")
     _remove_repeated_marginal_lines(pages)
     for page in pages:
         review_reasons.extend(warning for warning in page.warnings if warning.startswith("table_review:"))

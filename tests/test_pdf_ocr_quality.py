@@ -400,3 +400,54 @@ def test_ocr_worker_has_isolated_queue_and_delegates_shared_state_machine(monkey
     assert ocr.process_ocr_cleaning_file.run("file-1") is True
     assert seen == ["file-1"]
     assert ocr.process_ocr_cleaning_file.name == "ai_management.process_ocr_cleaning_file"
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_book_mixed_pdf_can_use_bounded_full_ocr(tmp_path, monkeypatch, complete):
+    from knowledge_cleaner import pdf_convert
+
+    source = tmp_path / "book-mixed.pdf"
+    _blank_pdf(source, 2)
+    native = [_page(1, "Source passage " * 10), _page(2, "", image_count=1)]
+    monkeypatch.setattr(pdf_convert, "_extract_pypdf_pages", lambda _reader: native)
+    output = [_page(1, "OCR source first passage " * 4, confidence=0.99)]
+    if complete:
+        output.append(_page(2, "OCR source second passage " * 4, confidence=0.99))
+    backend = _DPIBackend([output, output])
+    result = pdf_convert.convert_pdf(
+        source,
+        ocr_backend=backend,
+        allow_mixed_book_ocr=True,
+    )
+    assert result.ocr_used
+    if complete:
+        assert "second passage" in result.markdown
+        assert result.status == "ready"
+    else:
+        assert "second passage" not in result.markdown
+        assert any(reason.startswith("BOOK_OCR_INCOMPLETE") for reason in result.review_reasons)
+        assert result.status == "review"
+
+
+def test_mixed_book_ocr_does_not_bypass_page_cap(tmp_path, monkeypatch):
+    from knowledge_cleaner import pdf_convert
+
+    source = tmp_path / "book-mixed.pdf"
+    _blank_pdf(source, 2)
+    monkeypatch.setattr(
+        pdf_convert,
+        "_extract_pypdf_pages",
+        lambda _reader: [
+            _page(1, "Source passage " * 10),
+            _page(2, "", image_count=1),
+        ],
+    )
+    backend = _DPIBackend([])
+    result = pdf_convert.convert_pdf(
+        source,
+        ocr_backend=backend,
+        ocr_max_pages=1,
+        allow_mixed_book_ocr=True,
+    )
+    assert not backend.dpis
+    assert result.backend == "ocr_page_limit"
