@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from ai_management.cleaning import STRATEGY_REGISTRY
 from ai_management.model_cleaning import PromptRequest
 from knowledge_cleaner.consultation_rag import (
@@ -131,24 +133,81 @@ def test_consultation_rag_treats_client_goal_as_background_not_problem_action():
     assert result.cases[0].problem_signals == []
 
 
-def test_consultation_rag_drops_unsupported_advice_without_dropping_case():
+_SOURCE = {
+    "b0001": "已经有客户基础。",
+    "b0002": "销售表达没有形成稳定转化。",
+    "b0003": "顾问建议先验证目标客户的真实需求。",
+}
+
+
+def test_consultation_rag_unsupported_advice_must_not_disappear_silently():
     payload = _payload()
-    payload["cases"][0]["relevant_background"] = [
-        "建议扩大投放",
-        "已经有客户基础",
-    ]
-    payload["cases"][0]["reference_advice"] = ["没有对应证据的建议"]
+    payload["cases"][0]["reference_advice"] = ["先扩大投放"]
+    with pytest.raises(ValueError, match="建议缺少对应"):
+        validate_consultation_rag_response(payload, source_blocks=_SOURCE)
+
+
+def test_one_authoritative_advice_quote_is_rendered():
+    from knowledge_cleaner.consultation_rag import render_case_markdown
+    payload = _payload()
+    payload["cases"][0]["reference_advice"] = []
+    result = validate_consultation_rag_response(payload, source_blocks=_SOURCE)
+    assert result.cases[0].reference_advice == ["先验证目标客户的真实需求"]
+    assert result.cases[0].evidence[-1].source_block_ids == ["b0003"]
+    assert "先验证目标客户的真实需求" in render_case_markdown("c01", result.cases[0])
+
+
+def test_missing_advice_cannot_hide_when_source_has_a_clear_cue():
+    payload = _payload()
+    payload["cases"][0]["reference_advice"] = []
+    payload["cases"][0]["evidence"].pop()
+    with pytest.raises(ValueError, match="原文有明确建议线索"):
+        validate_consultation_rag_response(payload, source_blocks=_SOURCE)
+
+
+@pytest.mark.parametrize("no_advice", [
+    "这次只列问题，未讨论下一步。",
+    "顾问建议：无。",
+    "顾问建议：",
+    "客户已建议销售部核对数字；本次未记录顾问建议。",
+])
+def test_consultation_rag_allows_actual_absence_of_advice(no_advice):
+    payload = _payload()
+    payload["cases"][0]["reference_advice"] = []
+    payload["cases"][0]["evidence"].pop()
     result = validate_consultation_rag_response(
-        payload,
-        source_blocks={
-            "b0001": "建议扩大投放",
-            "b0002": "已经有客户基础",
-            "b0003": "销售表达没有形成稳定转化",
-            "b0004": "先验证目标客户的真实需求",
-        },
+        payload, source_blocks={**_SOURCE, "b0003": no_advice},
     )
-    assert result.cases[0].relevant_background == ["已经有客户基础"]
     assert result.cases[0].reference_advice == []
+
+
+def test_advice_points_to_the_right_block_and_cannot_use_ellipsis():
+    payload = _payload()
+    payload["cases"][0]["reference_advice"] = []
+    payload["cases"][0]["evidence"][-1]["source_block_ids"] = ["b0002"]
+    with pytest.raises(ValueError, match="建议出处与原文不符"):
+        validate_consultation_rag_response(payload, source_blocks=_SOURCE)
+    payload["cases"][0]["evidence"][-1] = {
+        "kind": "advice", "source_block_ids": ["b0003"],
+        "quote": "先验证目标...真实需求",
+    }
+    with pytest.raises(ValueError, match="建议出处与原文不符"):
+        validate_consultation_rag_response(payload, source_blocks=_SOURCE)
+
+
+def test_advice_cannot_cut_away_an_immediate_negation():
+    payload = _payload()
+    case = payload["cases"][0]
+    case["reference_advice"] = []
+    case["evidence"][-1] = {
+        "kind": "advice", "source_block_ids": ["b0003"], "quote": "建议立即扩大广告投放",
+    }
+    source = {**_SOURCE, "b0003": "顾问不建议立即扩大广告投放。"}
+    with pytest.raises(ValueError, match="建议出处与原文不符"):
+        validate_consultation_rag_response(payload, source_blocks=source)
+    case["evidence"][-1]["quote"] = "不建议立即扩大广告投放"
+    result = validate_consultation_rag_response(payload, source_blocks=source)
+    assert result.cases[0].reference_advice == ["不建议立即扩大广告投放"]
 
 
 def test_publication_injects_child_boundaries_only_at_publish_time():

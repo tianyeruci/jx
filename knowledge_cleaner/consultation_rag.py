@@ -116,17 +116,28 @@ def _contains_chinese(value: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", value))
 
 
+# Only unambiguous suggestion cues trigger the empty-output guard. This is
+# not an advice detector for all styles; it never grants evidence by itself.
+_EXPLICIT_ADVICE = re.compile(
+    r"(?:^|[。；：\n])\s*(?:顾问建议|咨询师建议|导师建议)(?!\s*[为：:]?\s*(?:暂无|无|未|不明确))(?=[^\n。；]*[\u4e00-\u9fff])"
+    r"|强调[“「][^”」]{2,24}[”」]的?重要性[，,]\s*建议"
+)
+
+
+_OMITTED_NEGATION = re.compile(r"(?:不|不应|不宜|不得|无需|无须|未|否认|反对|不要|避免)$")
+
+
+def _advice_quote_matches(quote: str, source: str) -> bool:
+    """Require a contiguous extract, including an immediately preceding negation."""
+    quote_norm, source_norm = _normalized(quote), _normalized(source)
+    return bool(quote_norm) and any(
+        not _OMITTED_NEGATION.search(source_norm[max(0, occurrence.start() - 4):occurrence.start()])
+        for occurrence in re.finditer(re.escape(quote_norm), source_norm)
+    )
+
+
 def _normalize_model_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Apply safe lossy cleanup before strict validation.
-
-    Qwen frequently copies advice-like sentences into the factual background
-    arrays and emits ``reference_advice`` without an advice evidence item.  A
-    whole-source fallback for those presentation mistakes discards otherwise
-    traceable cases.  We remove only those unsafe, unsupported fields; all
-    remaining structure, evidence quotes, IDs, enums and source coverage stay
-    strict in ``model_validate`` below.
-    """
-
+    """Clean fact fields; never drop advice merely because evidence is missing."""
     normalized = dict(payload)
     raw_cases = normalized.get("cases")
     if not isinstance(raw_cases, list):
@@ -151,20 +162,6 @@ def _normalize_model_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
                 for value in signals
                 if not isinstance(value, str)
                 or _is_factual(value, problem_signal=True)
-            ]
-        evidence = case.get("evidence")
-        advice_quotes = {
-            str(item.get("quote")).strip()
-            for item in evidence
-            if isinstance(item, dict) and item.get("kind") == "advice"
-            and str(item.get("quote") or "").strip()
-        } if isinstance(evidence, list) else set()
-        reference_advice = case.get("reference_advice")
-        if isinstance(reference_advice, list):
-            case["reference_advice"] = [
-                value
-                for value in reference_advice
-                if isinstance(value, str) and value.strip() in advice_quotes
             ]
         cases.append(case)
     normalized["cases"] = cases
@@ -200,6 +197,24 @@ def validate_consultation_rag_response(
             raise ValueError(f"咨询案例{index}缺少background或problem证据")
         for evidence in case.evidence:
             cited_ids = set(evidence.source_block_ids)
+            if evidence.kind == "advice":
+                if not cited_ids:
+                    # Old responses can omit IDs. Recover only a unique exact
+                    # source, or use the existing bounded repair path.
+                    matches = [
+                        key for key, block in source_blocks.items()
+                        if _advice_quote_matches(evidence.quote, str(block))
+                    ]
+                    if len(matches) != 1:
+                        raise ValueError(f"咨询案例{index}建议出处缺失或不唯一")
+                    evidence.source_block_ids = matches
+                    cited_ids = set(matches)
+                if not any(
+                    key in source_blocks
+                    and _advice_quote_matches(evidence.quote, str(source_blocks[key]))
+                    for key in cited_ids
+                ):
+                    raise ValueError(f"咨询案例{index}建议出处与原文不符")
             if cited_ids and not cited_ids <= set(source_blocks):
                 raise ValueError(f"咨询案例{index}存在未知来源块引用")
             quote_source = (
@@ -209,17 +224,25 @@ def validate_consultation_rag_response(
             )
             if not evidence_quote_matches(evidence.quote, quote_source):
                 raise ValueError(f"咨询案例{index}存在无法回溯的证据引用")
-        advice_quotes = {
+        advice_quotes = list(dict.fromkeys(
             item.quote.strip() for item in case.evidence if item.kind == "advice"
-        }
-        if case.reference_advice and not advice_quotes:
-            raise ValueError(f"咨询案例{index}的reference_advice缺少advice证据")
-        if any(item.strip() not in advice_quotes for item in case.reference_advice):
-            raise ValueError(f"咨询案例{index}的reference_advice不是可回溯原文")
+        ))
+        if any(_normalized(item) not in {_normalized(q) for q in advice_quotes}
+               for item in case.reference_advice):
+            raise ValueError(f"咨询案例{index}建议缺少对应的原文引用")
+        if len(advice_quotes) > 10:
+            raise ValueError(f"咨询案例{index}建议超过十条，请合并重复建议")
+        # One authoritative field: the displayed advice is the verified quote,
+        # never a separately generated paraphrase that can contradict it.
+        case.reference_advice = advice_quotes
         serialized = response.model_dump_json()
         for token in sensitive_tokens:
             if token and token.casefold() in serialized.casefold():
                 raise ValueError("咨询案例模型结果仍包含受保护身份")
+    if not any(case.reference_advice for case in response.cases) and any(
+        _EXPLICIT_ADVICE.search(str(block)) for block in source_blocks.values()
+    ):
+        raise ValueError("原文有明确建议线索，但清洗结果无建议引用")
     for left in range(len(response.cases)):
         for right in range(left + 1, len(response.cases)):
             first = set(response.cases[left].primary_problem)
