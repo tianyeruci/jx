@@ -5,6 +5,7 @@ from knowledge_cleaner.consultation_advice import (
     AdviceSelection,
     advice_messages,
     make_review_fallback,
+    missed_directive_blocks,
     verify_advice_selection,
 )
 
@@ -98,3 +99,14 @@ def test_no_context_inheritance_from_history_or_other_block():
         review = verify_advice_selection({"status": "present", "ids": [key]}, blocks)
         assert review.status == "repair"
         assert not review.quotes
+
+
+def test_missing_clear_directive_only_rechecks_its_source_block():
+    blocks = {
+        "b0001": "每篇公众号文末务必添加广告位。",
+        "b0002": "业务已有基础，建议逐步构建产品闭环。",
+        "b0003": "此前的顾问建议提高课程价格，当时没有执行。",
+        "b0004": "本次没有给出任何建议。",
+    }
+    assert missed_directive_blocks(blocks, (("b0001", blocks["b0001"]),)) == ("b0002",)
+    assert not missed_directive_blocks(blocks, (("b0001", blocks["b0001"]), ("b0002", blocks["b0002"])))

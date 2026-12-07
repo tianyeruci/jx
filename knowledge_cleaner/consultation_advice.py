@@ -122,6 +122,40 @@ def verify_advice_selection(
     return AdviceReview("ready", tuple(verified))
 
 
+# Find clear directives missed even when the model returns otherwise valid IDs.
+# These are review triggers, not automatically published advice.
+_CLEAR_DIRECTIVE = re.compile(
+    r"务必|顾问(?:明确)?建议|建议(?:逐步|优先|首先|明确|制定|增加|减少|调整|保留|设置|暂停|暂缓)"
+)
+_REPORTED_DIRECTIVE = re.compile(r"^(?:上次|此前|去年|历史上|之前|客户自述|客户回忆|与会者回忆)")
+
+
+def missed_directive_spans(
+    blocks: Mapping[str, str], quotes: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    covered: dict[str, list[str]] = {}
+    for block, evidence in quotes:
+        covered.setdefault(block, []).append(evidence)
+    missed: list[str] = []
+    for span_id, (block, sentence) in consultation_source_spans(blocks).items():
+        if _REPORTED_DIRECTIVE.search(sentence) or _NO_ACTION.search(sentence):
+            continue
+        if any(
+            not any(sentence[m.start():] in quote for quote in covered.get(block, []))
+            for m in _CLEAR_DIRECTIVE.finditer(sentence)
+        ):
+            missed.append(span_id)
+    return tuple(missed)
+
+
+
+def missed_directive_blocks(
+    blocks: Mapping[str, str], quotes: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    spans = consultation_source_spans(blocks)
+    return tuple(dict.fromkeys(spans[key][0] for key in missed_directive_spans(blocks, quotes)))
+
+
 def make_review_fallback(
     blocks: Mapping[str, str], *, selected_blocks: tuple[str, ...], protected: tuple[str, ...] = (),
 ) -> dict[str, Any]:
