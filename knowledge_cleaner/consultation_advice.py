@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
@@ -57,6 +58,37 @@ def advice_messages(blocks: Mapping[str, str], *, repair: bool = False) -> list[
     ]
 
 
+# A numbered span can end in the middle of a list in flattened OCR output.
+# Inherit scope only from a contiguous, explicit advice lead-in and a list label.
+_LIST_HANDOFF = re.compile(r"(?:目标|指标|示例|方案|做法|策略|机制|举例|例如|比如|如)[：:]$")
+_ADVICE_LEAD = re.compile(r"建议(?:制定|明确|设定|设置|采取|执行|提供|使用|安排|增加|调整|实施|采用|把|将)")
+_EXAMPLE_HANDOFF = re.compile(r"(?:如|例如|比如|举例)[：:]$")
+_HISTORY_LEAD = re.compile(r"^(?:目前|此前|过去|上周|上月|去年|截至|据统计|已经|实际|原先)")
+
+
+def _scoped_list_quote(
+    key: str, spans: Mapping[str, tuple[str, str]],
+) -> str | None:
+    block, source = spans[key]
+    part = int(key.rsplit(":", 1)[1])
+    # Avoid inheriting advice scope onto a new statement or factual report.
+    if part == 1 or _HISTORY_LEAD.search(source) or _NO_ACTION.search(source):
+        return None
+    chain = [source]
+    for earlier in range(part - 1, max(0, part - 4), -1):
+        entry = spans.get(f"{block}:{earlier}")
+        if not entry or not _LIST_HANDOFF.search(entry[1]):
+            break
+        prefix = entry[1]
+        chain.insert(0, prefix)
+        if _ADVICE_LEAD.search(prefix) and not _NO_ACTION.search(prefix):
+            if _EXAMPLE_HANDOFF.search(prefix) or re.match(
+                r"^(?:从\d|到\d|年底达到\d|净增\d|提升至?\d|达到\d)", source,
+            ):
+                return "".join(chain)
+    return None
+
+
 def verify_advice_selection(
     payload: Mapping[str, Any], blocks: Mapping[str, str], *, protected: tuple[str, ...] = (),
 ) -> AdviceReview:
@@ -74,8 +106,11 @@ def verify_advice_selection(
             continue
         block, source = spans[key]
         if not _ACTION_CUE.search(source) or _NO_ACTION.search(source):
-            issues.append(f"疑似不是建议：{key}")
-            continue
+            scoped = _scoped_list_quote(key, spans)
+            if scoped is None:
+                issues.append(f"疑似不是建议：{key}")
+                continue
+            source = scoped
         if any(value and value.casefold() in source.casefold() for value in protected):
             issues.append(f"含待脱敏信息：{key}")
             continue

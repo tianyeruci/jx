@@ -61,3 +61,40 @@ def test_fallback_keeps_only_allowed_source_and_cannot_publish():
         "status": "review_required", "publishable": False,
         "source_excerpts": [{"block": "b0002", "text": DOC["b0002"]}],
     }
+
+
+
+def test_ocr_split_target_inherits_an_explicit_proposed_growth_plan():
+    text = (
+        "建议制定具体增长指标：微信好友目标：从2000提升至3000人公众号粉丝目标："
+        "从1000增长至2000人九块九社群成员目标：年底达到200人"
+    )
+    blocks = {"b0001": text}
+    from knowledge_cleaner.consultation_rag import consultation_source_spans
+
+    spans = consultation_source_spans(blocks)
+    tail = next(key for key, (_, value) in spans.items() if value == "年底达到200人")
+    review = verify_advice_selection({"status": "present", "ids": [tail]}, blocks)
+    assert review.status == "ready"
+    assert review.quotes == (("b0001", text),)
+
+
+def test_scoped_example_preserves_source_instead_of_becoming_standalone_advice():
+    text = (
+        "服务产品建议明确对应赠品策略与限时优惠策略，如："
+        "今日下单赠送课程/PPT/群陪跑服务限定期限内报名享原价减免、群专属福利"
+    )
+    blocks = {"b0001": text}
+    review = verify_advice_selection({"status": "present", "ids": ["b0001:2"]}, blocks)
+    assert review.status == "ready"
+    assert review.quotes == (("b0001", text),)
+
+
+def test_no_context_inheritance_from_history_or_other_block():
+    historical = {"b0001": "此前已制定具体增长指标与公众号粉丝目标：从1000增长至2000人"}
+    stopped = {"b0001": "建议制定具体增长指标和公众号粉丝目标：上月达到200人"}
+    cross_block = {"b0001": "建议制定具体增长指标和公众号粉丝目标：", "b0002": "年底达到200人"}
+    for blocks, key in ((historical, "b0001:2"), (stopped, "b0001:2"), (cross_block, "b0002:1")):
+        review = verify_advice_selection({"status": "present", "ids": [key]}, blocks)
+        assert review.status == "repair"
+        assert not review.quotes
