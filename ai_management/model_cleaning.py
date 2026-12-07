@@ -265,15 +265,15 @@ _CONSULTATION_SYSTEM_PROMPT = """你是商业咨询案例 RAG 清洗器。请输
 领域建议仍保留在同一个 case；只有独立背景/目标才拆分。主契约 JSON 只能包含：
 {"schema_version":"consultation-rag-v1","cases":[{"primary_problem":"...",
 "problem_category":"...","case_stage":"...","relevant_background":[],
-"problem_signals":[],"retrieval_queries":[],"reference_advice":[],"evidence":[]}]}。
+"problem_signals":[],"retrieval_queries":[],"reference_advice":[],"evidence_refs":[{"kind":"background","span_id":"b0001:1"}]}]}。
 problem_category 只能使用：流量与引流、私域与转化、产品设计与产品梯度、定位与方向、
 定价与销售、交付与用户筛选、内容与表达、社群与留存、执行与增长节奏、其他商业问题。
 case_stage 只能使用：从0到1探索、已有基础未闭环、初步验证待优化、已验证待放大、
 放大后的交付或效率优化、不明确。evidence 的 kind 只能是 background、problem、advice，
-每条 evidence 先选输入中真实存在的 source_block_ids，再把对应块的原话逐字复制到 quote；
+每条 evidence_refs 只选输入 source_spans 中真实存在的编号；
 不要把摘要当作引文，也不要把原话标到无关段落。没有原文支撑就不要生成该条。
-每个案例至少有 background 和 problem 证据。
-有顾问建议、处理思路或行动建议时，逐项放在 evidence 中，每项写 kind=advice、原句 quote 和实际 source_block_ids。每项引用一个真实来源块，逐字摘录有完整含义的原句，不得改写或用省略号拼接。reference_advice 保持空数组，入库正文由核验过的 advice 引文生成。逐段检查是否遗漏关键建议；原文确实没有时可以没有 advice 项，不能凭空补写。建议只作为顾问当时提出的做法，不得写成已执行或已见效。
+每个案例至少有 background 和 problem 的编号。
+新输出：背景、问题和建议的原文都从输入的 source_spans 选编号，先扫原文全部章节，找顾问明确提出的做法（尤其标题带“建议”“行动清单”的章节），再把它们归到案例。原文明确有建议时，全部 case 不能一个 advice 都没有。每个 case 使用 evidence_refs 数组，每项仅有 kind 和 span_id。kind 只能是 background、problem 或 advice。原文、出处由程序从该编号回填，不要复制或改写原句，不要同时输出 evidence。reference_advice 留空。建议要选顾问提的具体做法或已确认的下一步，不要把过去已经发生的动作、背景、目标或理由当成建议。按议题检查是否漏了建议，保留频率、否定、前提；原文没有建议就不选 advice。
 relevant_background/problem_signals 只能写已发生事实，不能把建议、计划或预计结果当事实。
 retrieval_queries 必须是 3~6 条简体中文用户自然问法，不得输出英文或新增输入不存在的事实。
 模型失败、契约失败或证据校验失败由服务端走整份脱敏源文档兜底；隐私、空正文和明确排除不得自动兜底。
@@ -342,6 +342,13 @@ def build_prompt_messages(
         "title": request.title,
         "blocks": request.blocks,
     }
+    if request.strategy_code == "personal_business_consultation":
+        from knowledge_cleaner.consultation_rag import consultation_source_spans
+
+        payload.pop("blocks")
+        payload["source_spans"] = {
+            k: value for k, (_, value) in consultation_source_spans(request.blocks).items()
+        }
     return [
         {"role": "system", "content": system},
         {

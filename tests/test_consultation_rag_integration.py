@@ -210,6 +210,71 @@ def test_advice_cannot_cut_away_an_immediate_negation():
     assert result.cases[0].reference_advice == ["不建议立即扩大广告投放"]
 
 
+def _ref_payload(advice=True):
+    payload = _payload()
+    case = payload["cases"][0]
+    case["reference_advice"] = []
+    case.pop("evidence")
+    case["evidence_refs"] = [
+        {"kind": "background", "span_id": "b0001:1"},
+        {"kind": "problem", "span_id": "b0002:1"},
+    ]
+    if advice:
+        case["evidence_refs"].append({"kind": "advice", "span_id": "b0003:1"})
+    return payload
+
+
+def test_advice_refs_materialize_original_punctuation_and_retain_negation():
+    source = {**_SOURCE, "b0003": "顾问不建议马上扩大\n广告投放。"}
+    result = validate_consultation_rag_response(_ref_payload(), source_blocks=source)
+    case = result.cases[0]
+    assert case.reference_advice == ["顾问不建议马上扩大广告投放。"]
+    assert case.evidence[-1].source_block_ids == ["b0003"]
+    assert case.evidence[0].quote == "已经有客户基础。"
+
+
+def test_advice_refs_reject_nonexistent_and_disallow_model_rewriting():
+    payload = _ref_payload()
+    ref = payload["cases"][0]["evidence_refs"][-1]
+    ref["span_id"] = "b0003:999"
+    with pytest.raises(ValueError, match="原文编号不存在"):
+        validate_consultation_rag_response(payload, source_blocks=_SOURCE)
+    ref["span_id"] = "b0003:1"
+    ref["quote"] = "改写的非原句"
+    with pytest.raises(ValueError, match="原文编号结构无效"):
+        validate_consultation_rag_response(payload, source_blocks=_SOURCE)
+
+
+def test_advice_refs_reject_rationale_and_allow_absent_advice():
+    source = {**_SOURCE, "b0003": "前四个用户的价值是帮助梳理交付问题。"}
+    with pytest.raises(ValueError, match="建议编号疑似背景"):
+        validate_consultation_rag_response(_ref_payload(), source_blocks=source)
+    assert validate_consultation_rag_response(
+        _ref_payload(advice=False), source_blocks=source,
+    ).cases[0].reference_advice == []
+
+
+def test_numbered_advice_section_cannot_silently_publish_without_advice():
+    source = {
+        **_SOURCE,
+        "b0003": "四、产品权益与交付边界建议\n课程权益应优先沉淀为图文课和录播视频课。"
+                 "\n五、背景信息\n客户已拥有订阅者。",
+    }
+    with pytest.raises(ValueError, match="原文有明确建议线索"):
+        validate_consultation_rag_response(_ref_payload(advice=False), source_blocks=source)
+
+
+def test_heading_alone_or_explicit_absence_is_not_advice():
+    source = {
+        **_SOURCE,
+        "b0003": "四、产品权益与交付边界建议\n本次未讨论任何建议。"
+                 "\n五、背景信息\n客户已拥有订阅者。",
+    }
+    assert validate_consultation_rag_response(
+        _ref_payload(advice=False), source_blocks=source,
+    ).cases[0].reference_advice == []
+
+
 def test_publication_injects_child_boundaries_only_at_publish_time():
     rendered = render_publication_markdown(
         "# 匿名案例\n\n## 核心问题\n问题一\n\n## 背景\n背景一",

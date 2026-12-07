@@ -760,10 +760,12 @@ def _model_contract_retry_hint(exc: Exception) -> str:
         return (
             "先从输入来源块逐字选出能证明本案例已发生事实的背景原文，填入 kind=background 的证据并引用相应块；再据此填写 relevant_background。建议、计划和预期不能充当背景。若原文没有本案例的事实背景和问题证据，就不要输出该案例；不得捏造或借用其他案例的背景，并重新核对所有引文。"
         )
-    if "建议出处" in message or "建议缺少对应" in message or "清洗结果无建议引用" in message:
+    if "原文编号" in message or "建议编号" in message or any(
+        label in message for label in ("建议出处", "建议缺少对应", "清洗结果无建议引用")
+    ):
         return (
-            "仅修复建议证据：回原稿找到相关顾问建议，逐句原样放入 evidence，标 kind=advice "
-            "和真实 source_block_ids；reference_advice 留空，由已核验引文生成。"
+            "仅修复有问题的证据编号：从 source_spans 选原文，放入 evidence_refs，附 kind 和 span_id；"
+            "建议标 kind=advice；reference_advice 留空，由已核验原文生成。"
             "其他已经正确的背景、问题、分类和案例边界保持不变。没有原文建议不要编。"
         )
     if "risks_or_limits" in message and any(

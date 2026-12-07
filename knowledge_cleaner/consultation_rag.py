@@ -127,6 +127,108 @@ _EXPLICIT_ADVICE = re.compile(
 _OMITTED_NEGATION = re.compile(r"(?:不|不应|不宜|不得|无需|无须|未|否认|反对|不要|避免)$")
 
 
+_ACTION_CUE = re.compile(
+    r"建议|应[当优该着]|应沉淀|应取消|应增加|应通过|必须|需要|可以|不宜|避免|"
+    r"每天|每周|后续|优先|先|设置|添加|明确|完善|调整|取消|代替|转成|优化|"
+    r"扩大|增加|减少|准备|选取|建立|保留|验证|不要|不得|安排|坚持|限制|集中|聚焦|分开"
+)
+_NO_ACTION = re.compile(r"(?:未|没有)(?:给出|讨论|记录|形成|提出)(?:任何)?(?:建议|后续|行动)")
+
+
+_NUMBERED_SECTION = re.compile(
+    r"(?:^|\n)\s*[一二三四五六七八九十0-9]+[、.．]\s*([^\n。]{2,48})"
+)
+_ADVICE_SECTION_TITLE = re.compile(r"(?:建议|行动清单|解决思路|处理思路)\s*$")
+
+
+def _source_has_explicit_advice(source_blocks: Mapping[str, str]) -> bool:
+    """An advice heading is only a cue if the following text contains a proposed action."""
+    if any(_EXPLICIT_ADVICE.search(str(block)) for block in source_blocks.values()):
+        return True
+    joined = "\n".join(str(block) for block in source_blocks.values())
+    headings = list(_NUMBERED_SECTION.finditer(joined))
+    for index, head in enumerate(headings):
+        if not _ADVICE_SECTION_TITLE.search(head.group(1)):
+            continue
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(joined)
+        body = joined[head.end():min(end, head.end() + 600)].strip()
+        if len(body) >= 12 and not _NO_ACTION.search(body[:70]) and _ACTION_CUE.search(body):
+            return True
+    return False
+
+
+def consultation_source_spans(source_blocks: Mapping[str, str]) -> dict[str, tuple[str, str]]:
+    """Deterministically number verbatim sentences inside source blocks."""
+    spans: dict[str, tuple[str, str]] = {}
+    for block_id, value in source_blocks.items():
+        # Collapse layout-only wrapping; punctuation and negation are retained.
+        source = re.sub(r"\s+", "", str(value))
+        start, part = 0, 0
+        for boundary in re.finditer(r"[。！？；：]", source):
+            end = boundary.end()
+            sentence = source[start:end]
+            if len(sentence) < 12:
+                continue
+            if sentence.endswith("：") and (
+                len(sentence) < 20 or _OMITTED_NEGATION.search(sentence[:-1])
+                or re.search(r"不(?:建议|应|宜)|不要|不得", sentence)
+            ):
+                continue
+            part += 1
+            spans[f"{block_id}:{part}"] = (block_id, sentence)
+            start = end
+        tail = source[start:]
+        if tail and len(tail) < 6 and part:
+            key = f"{block_id}:{part}"
+            spans[key] = (block_id, spans[key][1] + tail)
+        elif tail:
+            spans[f"{block_id}:{part + 1}"] = (block_id, tail)
+    return spans
+
+
+def _materialize_evidence_refs(
+    payload: Mapping[str, Any], source_blocks: Mapping[str, str],
+) -> dict[str, Any]:
+    """Use source text, never let the model pair a quote with a made-up summary."""
+    normalized = dict(payload)
+    raw = normalized.get("cases")
+    if not isinstance(raw, list):
+        return normalized
+    spans = consultation_source_spans(source_blocks)
+    cases: list[Any] = []
+    for index, original in enumerate(raw, start=1):
+        if not isinstance(original, dict) or "evidence_refs" not in original:
+            cases.append(original)
+            continue
+        case = dict(original)
+        refs = case.pop("evidence_refs")
+        if not isinstance(refs, list) or len(refs) > 20 or case.get("evidence"):
+            raise ValueError(f"咨询案例{index}原文编号结构无效")
+        evidence = []
+        seen: set[tuple[str, str]] = set()
+        for ref in refs:
+            if not isinstance(ref, dict) or set(ref) != {"kind", "span_id"}:
+                raise ValueError(f"咨询案例{index}原文编号结构无效")
+            kind, span_id = ref["kind"], ref["span_id"]
+            if not isinstance(kind, str) or kind not in ("background", "problem", "advice"):
+                raise ValueError(f"咨询案例{index}原文编号类型无效")
+            if not isinstance(span_id, str) or span_id not in spans:
+                raise ValueError(f"咨询案例{index}原文编号不存在")
+            if (kind, span_id) in seen:
+                continue
+            seen.add((kind, span_id))
+            block, quote = spans[span_id]
+            if kind == "advice" and (
+                not _ACTION_CUE.search(quote) or _NO_ACTION.search(quote)
+            ):
+                raise ValueError(f"咨询案例{index}建议编号疑似背景或没有实际建议")
+            evidence.append({"kind": kind, "quote": quote, "source_block_ids": [block]})
+        case["evidence"] = evidence
+        cases.append(case)
+    normalized["cases"] = cases
+    return normalized
+
+
 def _advice_quote_matches(quote: str, source: str) -> bool:
     """Require a contiguous extract, including an immediately preceding negation."""
     quote_norm, source_norm = _normalized(quote), _normalized(source)
@@ -181,7 +283,9 @@ def validate_consultation_rag_response(
     fallback rather than publishing a partial meeting.
     """
 
-    response = ConsultationRagResponse.model_validate(_normalize_model_payload(payload))
+    response = ConsultationRagResponse.model_validate(
+        _normalize_model_payload(_materialize_evidence_refs(payload, source_blocks))
+    )
     source = "\n\n".join(str(value) for value in source_blocks.values())
     for index, case in enumerate(response.cases, start=1):
         if not all(_contains_chinese(query) for query in case.retrieval_queries):
@@ -239,8 +343,8 @@ def validate_consultation_rag_response(
         for token in sensitive_tokens:
             if token and token.casefold() in serialized.casefold():
                 raise ValueError("咨询案例模型结果仍包含受保护身份")
-    if not any(case.reference_advice for case in response.cases) and any(
-        _EXPLICIT_ADVICE.search(str(block)) for block in source_blocks.values()
+    if not any(case.reference_advice for case in response.cases) and _source_has_explicit_advice(
+        source_blocks
     ):
         raise ValueError("原文有明确建议线索，但清洗结果无建议引用")
     for left in range(len(response.cases)):
