@@ -221,7 +221,12 @@ def _materialize_evidence_refs(
             if kind == "advice" and (
                 not _ACTION_CUE.search(quote) or _NO_ACTION.search(quote)
             ):
-                raise ValueError(f"咨询案例{index}建议编号疑似背景或没有实际建议")
+                from .consultation_advice import _scoped_list_quote
+
+                scoped = _scoped_list_quote(span_id, spans)
+                if scoped is None:
+                    raise ValueError(f"咨询案例{index}建议编号疑似背景或没有实际建议")
+                quote = scoped
             evidence.append({"kind": kind, "quote": quote, "source_block_ids": [block]})
         case["evidence"] = evidence
         cases.append(case)
