@@ -388,3 +388,323 @@ def test_consultation_rag_rejects_real_quote_from_wrong_block():
         raise AssertionError("A quote may not be anchored to a different block")
     payload["cases"][0]["evidence"][1]["source_block_ids"] = ["b0002"]
     assert validate_consultation_rag_response(payload, source_blocks=blocks).cases
+
+
+def test_plain_consultant_answer_without_action_is_preserved():
+    source = {**_SOURCE, "b0003": "顾问回答：成交率低的主要原因是产品定位模糊。"}
+    result = validate_consultation_rag_response(_ref_payload(), source_blocks=source)
+    assert result.cases[0].reference_advice == [source["b0003"]]
+
+
+def test_missing_plain_answer_is_not_a_success():
+    source = {**_SOURCE, "b0003": "顾问回答：成交率低的主要原因是产品定位模糊。"}
+    with pytest.raises(ValueError, match="原文有明确建议线索"):
+        validate_consultation_rag_response(_ref_payload(advice=False), source_blocks=source)
+
+
+def test_real_validator_rejects_swapped_answers_within_same_source_block():
+    from copy import deepcopy
+
+    base = _ref_payload(advice=False)["cases"][0]
+    other = deepcopy(base)
+    base["primary_problem"] = "为什么课程页的试用转化率持续偏低"
+    other["primary_problem"] = "为什么社群成员每周的留存持续偏低"
+    source = {
+        "b0001": "已经有客户基础。",
+        "b0011": (
+            "问题一：为什么课程页的试用转化率持续偏低？\n"
+            "顾问回答：页面没有交代试用范围。\n"
+            "问题二：为什么社群成员每周的留存持续偏低？\n"
+            "顾问回答：每周发布欢迎话题。"
+        ),
+    }
+    # Legacy quote payload exercises the same path and ensures the negative
+    # cannot be explained away by an unmatched quote or bogus source ID.
+    for case, issue, answer in (
+        (base, "为什么课程页的试用转化率持续偏低", "顾问回答：页面没有交代试用范围。"),
+        (other, "为什么社群成员每周的留存持续偏低", "顾问回答：每周发布欢迎话题。"),
+    ):
+        del case["evidence_refs"]
+        case["evidence"] = [
+            {"kind": "background", "quote": "已经有客户基础。"},
+            {"kind": "problem", "quote": issue, "source_block_ids": ["b0011"]},
+            {"kind": "advice", "quote": answer, "source_block_ids": ["b0011"]},
+        ]
+    payload = {"schema_version": "consultation-rag-v1", "cases": [base, other]}
+    assert all(c.reference_advice for c in
+               validate_consultation_rag_response(payload, source_blocks=source).cases)
+    base["evidence"][-1], other["evidence"][-1] = other["evidence"][-1], base["evidence"][-1]
+    with pytest.raises(ValueError, match="另一个明确标注的问题"):
+        validate_consultation_rag_response(payload, source_blocks=source)
+
+
+
+def test_independent_answer_check_recovers_unlabeled_non_action_answer(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from ai_management.workers.tasks import model_cleaning as worker
+    from knowledge_cleaner.consultation_rag import ConsultationAnswerCheckError
+
+    source = {**_SOURCE, "b0003": "转化率走低的原因是产品定位模糊。"}
+    request = PromptRequest("personal_business_consultation", "item", "a" * 64, "匿名案例", source)
+    seen = []
+    returned = {"answers": [{"number": 1, "status": "answered", "span_ids": ["b0003:1"], "quotes": [source["b0003"]]}]}
+
+    def chat(*args, **kwargs):
+        prompt = json.loads(kwargs["messages_override"][1]["content"])
+        assert set(prompt) == {"questions", "source_spans"}
+        seen.append(kwargs["generation"])
+        return returned, {"input_tokens": 5, "output_tokens": 3}
+
+    monkeypatch.setattr(worker, "_realtime_chat", chat)
+    kwargs = dict(client=None, task=SimpleNamespace(model="current"), session=None,
+                  ordinal=1, generation=0, item_usage={})
+    checked = worker._check_live_consultation_answers(request, _ref_payload(advice=False), **kwargs)
+    assert checked["cases"][0]["reference_advice"] == [source["b0003"]]
+    assert seen == [10_000]
+    assert kwargs["item_usage"] == {"input_tokens": 5, "output_tokens": 3}
+    # Same problem; related background is not a meeting answer.
+    background_only = {**_SOURCE, "b0003": "\u8fd9\u6279\u8bfe\u7a0b\u6709 30 \u4f4d\u62a5\u540d\u8005\u3002"}
+    no_answer_request = PromptRequest(
+        "personal_business_consultation", "item", "a" * 64, request.title, background_only,
+    )
+    returned["answers"][0] = {"number": 1, "status": "unanswered", "span_ids": [], "quotes": []}
+    result = worker._check_live_consultation_answers(
+        no_answer_request, _ref_payload(advice=False), **kwargs,
+    )
+    assert result["cases"][0]["reference_advice"] == []
+    returned["answers"][0] = {"number": 1, "status": "uncertain", "span_ids": [], "quotes": []}
+    with pytest.raises(ConsultationAnswerCheckError, match="未自动入库") as exc_info:
+        worker._check_live_consultation_answers(request, _ref_payload(advice=False), **kwargs)
+    error = exc_info.value
+    assert error.diagnostic_code == "answer_uncertain"
+    doc = SimpleNamespace(audit_json={})
+    worker._mark_contract_failure(doc, error, final=True)
+    assert doc.audit_json["consultation_answer_gate"] == {
+        "outcome": "review", "reason": "answer_uncertain",
+    }
+    assert request.title not in doc.error_message
+
+
+def test_independent_check_cannot_silently_drop_a_reported_answer():
+    from knowledge_cleaner.consultation_rag import apply_consultation_answer_check
+
+    with pytest.raises(ValueError, match="未经独立复核"):
+        apply_consultation_answer_check(
+            _ref_payload(),
+            {"answers": [{"number": 1, "status": "unanswered", "span_ids": []}]},
+            _SOURCE,
+        )
+
+
+def test_answer_rolls_forward_without_optional_background_evidence():
+    from knowledge_cleaner.consultation_rag import (
+        apply_consultation_answer_check,
+        validate_consultation_answer_check_input,
+    )
+
+    payload = _ref_payload()
+    row = payload["cases"][0]
+    row["evidence_refs"] = row["evidence_refs"][1:]
+    validate_consultation_answer_check_input(payload, _SOURCE)
+
+    checked = {"answers": [{"number": 1, "status": "answered", "span_ids": ["b0003:1"]}]}
+    result = apply_consultation_answer_check(payload, checked, _SOURCE)
+    assert result.cases[0].relevant_background == []
+    assert [x.kind for x in result.cases[0].evidence] == ["problem", "advice"]
+    assert result.cases[0].reference_advice == [_SOURCE["b0003"]]
+
+    row["evidence_refs"] = row["evidence_refs"][1:]
+    with pytest.raises(ValueError):
+        validate_consultation_answer_check_input(payload, _SOURCE)
+
+
+def test_verifier_uses_only_exact_subspan_and_does_not_publish_goal_as_answer():
+    from knowledge_cleaner.consultation_rag import apply_consultation_answer_check
+    source = {**_SOURCE, "b0003": "当前报名人数为三十人，产品定位模糊是成交率低的主要原因。"}
+    payload = _ref_payload(advice=False)
+    quote = "产品定位模糊是成交率低的主要原因。"
+    check = {"answers": [{"number": 1, "status": "answered", "span_ids": ["b0003:1"], "quotes": [quote]}]}
+    result = apply_consultation_answer_check(payload, check, source, require_exact_quotes=True)
+    assert result.cases[0].reference_advice == [quote]
+    check["answers"][0]["quotes"] = ["报告证明确实有成交率问题"]
+    with pytest.raises(ValueError, match="连续引文"):
+        apply_consultation_answer_check(payload, check, source, require_exact_quotes=True)
+
+    goal = "年度目标明确为实现收入突破两万元。"
+    source["b0003"] = goal
+    payload["cases"][0]["primary_problem"] = "如何改善客户转化并达成年度销售目标"
+    check["answers"][0].update(span_ids=["b0003:1"], quotes=[goal])
+    with pytest.raises(ValueError, match="仅复述目标"):
+        apply_consultation_answer_check(payload, check, source, require_exact_quotes=True)
+
+
+def test_how_question_does_not_fail_when_verifier_replaces_goal_with_source_method():
+    from knowledge_cleaner.consultation_rag import (
+        apply_consultation_answer_check, consultation_answer_check_prompt,
+    )
+    goal = "年度目标明确为实现收入突破两万元。"
+    answer = "按月核对客户成交数和复购人数。"
+    source = {**_SOURCE, "b0003": goal, "b0004": answer}
+    payload = _ref_payload()
+    row = payload["cases"][0]
+    row["primary_problem"] = "如何改善客户转化并达成年度销售目标"
+    _, prompt = consultation_answer_check_prompt(payload, source)
+    assert prompt["questions"][0]["not_answer_span_ids"] == ["b0003:1"]
+    assert "b0003:1" not in prompt["source_spans"]
+    assert prompt["source_spans"]["b0004:1"] == answer
+    checked = {"answers": [{"number": 1, "status": "answered", "span_ids": ["b0004:1"], "quotes": [answer]}]}
+    result = apply_consultation_answer_check(payload, checked, source, require_exact_quotes=True)
+    assert result.cases[0].reference_advice == [answer]
+
+    checked["answers"][0] = {"number": 1, "status": "unanswered", "span_ids": [], "quotes": []}
+    with pytest.raises(ValueError, match="未经独立复核"):
+        apply_consultation_answer_check(payload, checked, source, require_exact_quotes=True)
+
+    row["primary_problem"] = "这次会议约定的年度销售目标是多少"
+    _, prompt = consultation_answer_check_prompt(payload, source)
+    assert prompt["questions"][0]["not_answer_span_ids"] == []
+    assert prompt["questions"][0]["goal_source_spans"] == {"b0003:1": goal}
+
+
+def test_independent_verifier_repairs_only_missing_question_once(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from ai_management.workers.tasks import model_cleaning as worker
+    from knowledge_cleaner.consultation_rag import ConsultationAnswerCheckError
+
+    request = PromptRequest("personal_business_consultation", "item", "a" * 64, "匿名案例", _SOURCE)
+    calls = []
+    complete = True
+    def chat(*args, **kwargs):
+        data = json.loads(kwargs["messages_override"][1]["content"])
+        calls.append((kwargs["generation"], data.get("required_question_numbers")))
+        if kwargs["generation"] == 10000 or not complete:
+            return {"answers": []}, {"input_tokens": 5, "output_tokens": 3}
+        return {"answers": [{"number": 1, "status": "answered", "span_ids": ["b0003:1"],
+                             "quotes": [_SOURCE["b0003"]]}]}, {"input_tokens": 5, "output_tokens": 3}
+
+    monkeypatch.setattr(worker, "_realtime_chat", chat)
+    params = dict(client=None, task=SimpleNamespace(model="current"), session=None,
+                  ordinal=1, generation=0, item_usage={})
+    result = worker._check_live_consultation_answers(request, _ref_payload(advice=False), **params)
+    assert result["cases"][0]["reference_advice"] == [_SOURCE["b0003"]]
+    assert calls == [(10000, None), (20000, [1])]
+    assert params["item_usage"] == {"input_tokens": 10, "output_tokens": 6}
+
+    calls.clear()
+    complete = False
+    with pytest.raises(ConsultationAnswerCheckError) as err:
+        worker._check_live_consultation_answers(request, _ref_payload(advice=False), **params)
+    assert err.value.diagnostic_code == "answer_question_count"
+    assert len(calls) == 2
+
+
+def test_paired_reference_contract_cannot_mismatch_reference_and_quote_lengths():
+    from knowledge_cleaner.consultation_rag import apply_consultation_answer_check
+    payload = _ref_payload(advice=False)
+    evidence = [{"span_id": "b0003:1", "quote": _SOURCE["b0003"]}]
+    checked = {"answers": [{"number": 1, "status": "answered", "evidence": evidence}]}
+    result = apply_consultation_answer_check(payload, checked, _SOURCE, require_exact_quotes=True)
+    assert result.cases[0].reference_advice == [_SOURCE["b0003"]]
+    evidence[0].pop("quote")
+    with pytest.raises(ValueError, match="结构无效"):
+        apply_consultation_answer_check(payload, checked, _SOURCE, require_exact_quotes=True)
+
+
+def test_named_recommended_list_can_continue_in_next_original_block_without_leaking_next_topic():
+    from knowledge_cleaner.consultation_rag import complete_consultation_named_list_continuations
+    index="b0003"
+    lead="课程入口设置建议：课程介绍页"
+    rest="作业提交页（提交本周练习）答疑预约页（申请线上答疑）"
+    source={**_SOURCE, index:lead, "b0004":rest, "b0005":"三、其他已完成的事项"}
+    payload=_ref_payload(advice=False)
+    case=payload["cases"][0]
+    del case["evidence_refs"]
+    case["evidence"]=[
+        {"kind":"background","quote":source["b0001"],"source_block_ids":["b0001"]},
+        {"kind":"problem","quote":source["b0002"],"source_block_ids":["b0002"]},
+        {"kind":"advice","quote":lead,"source_block_ids":[index]},
+    ]
+    base=validate_consultation_rag_response(payload, source_blocks=source)
+    corrected=complete_consultation_named_list_continuations(base,source)
+    assert corrected.cases[0].reference_advice==[lead,rest]
+    assert corrected.cases[0].evidence[-1].source_block_ids==["b0004"]
+    assert complete_consultation_named_list_continuations(corrected,source)==corrected
+    source["b0004"]="上期只有三十人报名"
+    assert complete_consultation_named_list_continuations(base,source).cases[0].reference_advice==[lead]
+
+
+
+
+def test_consultation_body_resolves_only_field_and_case_bound_locator():
+    from knowledge_cleaner.consultation_rag import (
+        ConsultationRagEvidence, _public_consultation_facts, render_case_markdown,
+        validate_consultation_rag_response,
+    )
+    fact = "目前课程每周直播一次。"
+    problem = "学员不知道课程结束后的交付边界。"
+    evidence = [
+        ConsultationRagEvidence(kind="background", quote=fact, source_block_ids=["b0001"]),
+        ConsultationRagEvidence(kind="problem", quote=problem, source_block_ids=["b0002"]),
+    ]
+    spans = {"b0001:1": ("b0001", fact), "b0002:1": ("b0002", problem),
+             "b0003:1": ("b0003", fact)}
+    assert _public_consultation_facts(
+        ["正常的文字描述", "b0001:1", "b0002:1", "b0003:1", "b0099:1"],
+        evidence, spans, problem_signal=False,
+    ) == ["正常的文字描述", fact]
+    assert _public_consultation_facts(
+        ["b0001:1", "b0002:1", "正文误带 b0003:1"],
+        evidence, spans, problem_signal=True,
+    ) == [problem]
+
+
+def test_consultation_answer_heading_and_renderer_backstop():
+    from knowledge_cleaner.consultation_rag import ConsultationRagCase, render_case_markdown
+    case = ConsultationRagCase.model_construct(
+        primary_problem="怎样把课程交付范围讲清楚",
+        relevant_background=["b0004:1", "每周开一次直播课"],
+        problem_signals=["b0018:2"],
+        reference_advice=["不明确交付范围会造成反复沟通。"],
+        retrieval_queries=["怎样明确交付边界"],
+    )
+    body = render_case_markdown("sample",case)
+    assert "## 回答\n- 不明确交付范围会造成反复沟通。" in body
+    assert "每周开一次直播课" in body
+    assert "b0004:1" not in body and "b0018:2" not in body
+    assert "## 回答" not in render_case_markdown("sample",case.model_copy(update={"reference_advice":[]}))
+
+
+
+def test_live_consultation_repairs_only_nonverbatim_quote(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from ai_management.workers.tasks import model_cleaning as worker
+    from knowledge_cleaner.consultation_rag import ConsultationAnswerCheckError, consultation_source_spans
+    source = _SOURCE
+    spans = consultation_source_spans(source)
+    payload = _ref_payload()
+    advice = next(r["span_id"] for r in payload["cases"][0]["evidence_refs"] if r["kind"] == "advice")
+    messages = []
+    good = True
+    def chat(*args, **kwargs):
+        p = json.loads(kwargs["messages_override"][1]["content"])
+        messages.append(kwargs["generation"])
+        if kwargs["generation"] == 10000:
+            return {"answers": [{"number":1,"status":"answered","evidence":[
+                {"span_id":advice,"quote":"不是原文中的连续引用"}
+            ]}]}, {}
+        assert kwargs["generation"] == 30000
+        assert list(p["corrections"]) == ["1:0"]
+        assert p["corrections"]["1:0"]["source"] == spans[advice][1]
+        return {"quotes":{"1:0": spans[advice][1] if good else "擅自补写"}}, {"output_tokens":3}
+    monkeypatch.setattr(worker, "_realtime_chat", chat)
+    request=PromptRequest("personal_business_consultation","item","a"*64,"匿名案例",source)
+    params=dict(client=None,task=SimpleNamespace(model="current"),session=None,ordinal=1,generation=0,item_usage={})
+    assert worker._check_live_consultation_answers(request,payload,**params)["cases"][0]["reference_advice"]
+    assert messages == [10000, 30000] and params["item_usage"]["output_tokens"] == 3
+    good=False
+    with pytest.raises(ConsultationAnswerCheckError) as exc:
+        worker._check_live_consultation_answers(request,payload,**params)
+    assert exc.value.diagnostic_code == "answer_nonverbatim"

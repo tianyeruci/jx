@@ -18,8 +18,13 @@ from sqlalchemy.orm import object_session, selectinload
 
 from knowledge_cleaner.chunking import prepare_chunks
 from knowledge_cleaner.consultation_rag import (
+    ConsultationAnswerCheckError,
     ConsultationRagResponse,
+    apply_consultation_answer_check,
+    consultation_answer_check_prompt,
+    consultation_answers_are_explicitly_bound,
     topic_for_problem_category,
+    validate_consultation_answer_check_input,
     validate_consultation_rag_response,
 )
 from knowledge_cleaner.consultation_rag import (
@@ -549,8 +554,10 @@ def _realtime_chat(
     model_task: ModelCleaningTask | None = None,
     generation: int = 0,
     ordinal: int = 0,
+    messages_override: list[dict[str, str]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    token_cost = _estimated_tokens(request) + 500
+    token_cost = (_estimated_tokens(request) if messages_override is None
+                  else prompt_input_upper_bound(messages_override)) + 500
     while True:
         wait_seconds = model_rate_limiter.acquire(
             model=model,
@@ -559,7 +566,8 @@ def _realtime_chat(
         if wait_seconds <= 0:
             break
         time.sleep(min(60, wait_seconds))
-    messages = build_prompt_messages(request, repair_hint=repair_hint)
+    messages = (messages_override if messages_override is not None
+                else build_prompt_messages(request, repair_hint=repair_hint))
     if session is None or model_task is None:
         return client.chat_json(messages, model=model)
     if model_task.lease_token:
@@ -609,6 +617,169 @@ def _realtime_chat(
     if response is None:
         raise ModelNoResponseError("模型操作已由其他 worker 占用，禁止重复发送")
     return response
+
+
+def _check_live_consultation_answers(
+    request: PromptRequest,
+    payload: dict[str, Any],
+    *,
+    client: BailianClient,
+    task: ModelCleaningTask,
+    session,
+    ordinal: int,
+    generation: int,
+    item_usage: dict[str, int],
+) -> dict[str, Any]:
+    if (request.strategy_code != "personal_business_consultation"
+            or str(payload.get("schema_version") or "") != "consultation-rag-v1"):
+        return payload
+    if consultation_answers_are_explicitly_bound(payload, request.blocks):
+        return payload
+    validate_consultation_answer_check_input(payload, request.blocks)
+    system, data = consultation_answer_check_prompt(payload, request.blocks)
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(data, ensure_ascii=False, sort_keys=True)},
+    ]
+    checked = None
+    try:
+        # Separate generation range: the evidence check cannot consume an
+        # extraction retry's idempotency marker.
+        checked, usage = _realtime_chat(
+            client, request, model=task.model, session=session, model_task=task,
+            generation=10000 + generation, ordinal=ordinal, messages_override=messages,
+        )
+        for key, count in usage.items():
+            item_usage[key] = int(item_usage.get(key) or 0) + count
+
+        questions = data["questions"]
+        expected_ids = {question["number"] for question in questions}
+        rows = checked.get("answers")
+        rows = [] if rows is None else rows
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or type(row.get("number")) is not int
+            for row in rows
+        ):
+            raise ConsultationAnswerCheckError("咨询回答复核缺少问题结果")
+        answered_ids = {row["number"] for row in rows}
+        if len(answered_ids) != len(rows) or not answered_ids <= expected_ids:
+            raise ConsultationAnswerCheckError("咨询回答复核引用或问题编号无效")
+
+        missing_ids = expected_ids - answered_ids
+        if missing_ids:
+            missing_data = {
+                **data,
+                "questions": [q for q in questions if q["number"] in missing_ids],
+                "required_question_numbers": sorted(missing_ids),
+            }
+            repair_messages = [
+                {"role": "system", "content": system + (
+                    "严格按 required_question_numbers 的编号逐一填写，每个编号必须有一行。"
+                    "只处理本轮列出的缺项，不确定要明确填写 uncertain，而不是省略。"
+                )},
+                {"role": "user", "content": json.dumps(missing_data, ensure_ascii=False, sort_keys=True)},
+            ]
+            additional, fix_usage = _realtime_chat(
+                client, request, model=task.model, session=session, model_task=task,
+                generation=20000 + generation, ordinal=ordinal, messages_override=repair_messages,
+            )
+            for key, count in fix_usage.items():
+                item_usage[key] = int(item_usage.get(key) or 0) + count
+            fixed_rows = additional.get("answers")
+            if (
+                not isinstance(fixed_rows, list) or len(fixed_rows) != len(missing_ids)
+                or any(not isinstance(row, dict) or type(row.get("number")) is not int for row in fixed_rows)
+                or {row["number"] for row in fixed_rows} != missing_ids
+            ):
+                raise ConsultationAnswerCheckError("咨询回答复核缺少问题结果")
+            checked = {"answers": rows + fixed_rows}
+        try:
+            return apply_consultation_answer_check(
+                payload, checked, request.blocks, require_exact_quotes=True,
+            ).model_dump(mode="json")
+        except ConsultationAnswerCheckError as original_error:
+            if "连续引文" not in str(original_error):
+                raise
+            source_spans = data["source_spans"]
+            question_by_number = {q["number"]: q["question"] for q in questions}
+            corrections = {}
+            patches = {}
+            fixed_rows = []
+            for row in checked["answers"]:
+                evidence = row.get("evidence")
+                if not isinstance(evidence, list):
+                    # Legacy shape remains supported by the ordinary path.
+                    raise original_error
+                row_copy = {**row, "evidence": [dict(e) for e in evidence]}
+                fixed_rows.append(row_copy)
+                for i, pair in enumerate(row_copy["evidence"]):
+                    sid = pair.get("span_id")
+                    quote = pair.get("quote")
+                    source = source_spans.get(sid)
+                    if not isinstance(source, str) or not isinstance(quote, str):
+                        raise original_error
+                    compact = "".join(quote.split())
+                    if len(compact) >= 4 and compact in "".join(source.split()):
+                        continue
+                    key = f"{row['number']}:{i}"
+                    patches[key] = pair
+                    corrections[key] = {
+                        "source": source,
+                        "span_id": sid,
+                        "question": question_by_number[row["number"]],
+                    }
+            if not corrections or len(corrections) > 8:
+                raise original_error
+            correction_messages = [
+                {"role": "system", "content": (
+                    '只修复当前列出的原文引用。每个编号只能从自己的 source 逐字复制一段连续、完整的答复。'
+                    '保留条件、否定和频次。不改问题编号，不换原文来源，不改写，不拼接。'
+                    '如果 source 没直接回答该问题，填 null。只输出：{"quotes":{"编号":"连续原文"}}。'
+                    '只回答传入编号，每个恰好一次。'
+                )},
+                {"role": "user", "content": json.dumps({"corrections": corrections}, ensure_ascii=False, sort_keys=True)},
+            ]
+            repaired, repair_usage = _realtime_chat(
+                client, request, model=task.model, session=session, model_task=task,
+                generation=30000 + generation, ordinal=ordinal, messages_override=correction_messages,
+            )
+            for key, count in repair_usage.items():
+                item_usage[key] = int(item_usage.get(key) or 0) + count
+            supplied = repaired.get("quotes")
+            if not isinstance(supplied, dict) or set(supplied) != set(corrections):
+                raise original_error
+            for key, quote in supplied.items():
+                raw = corrections[key]["source"]
+                if not isinstance(quote, str) or len("".join(quote.split())) < 4 or "".join(quote.split()) not in "".join(raw.split()):
+                    raise original_error
+                patches[key]["quote"] = quote
+            return apply_consultation_answer_check(
+                payload, {"answers": fixed_rows}, request.blocks, require_exact_quotes=True,
+            ).model_dump(mode="json")
+    except (LeaseLost, ModelPriceWindowError):
+        raise
+    except Exception as exc:
+        # The retry budget for this check is one invocation. Existing callers
+        # record the text-free hold and keep the source for diagnosis.
+        categories = (
+            ("连续引文", "answer_nonverbatim"),
+            ("遗漏否定", "answer_negation_omitted"),
+            ("仅复述目标", "goal_not_answer"),
+            ("归给多个", "answer_scope_conflict"),
+            ("无法确定", "answer_uncertain"),
+            ("未经独立复核", "extractor_verifier_disagreement"),
+            ("未定位到对应原文", "extractor_verifier_disagreement"),
+            ("引文须逐一对应", "answer_quote_count"),
+            ("缺少问题结果", "answer_question_count"),
+            ("引用或问题编号", "answer_reference_invalid"),
+            ("结构无效", "answer_shape_invalid"),
+        )
+        reason = next((code for clue, code in categories if clue in str(exc)), None)
+        error = ConsultationAnswerCheckError("咨询回答核验未通过，未自动入库")
+        error.diagnostic_code = reason or (
+            "answer_provider_no_response" if checked is None else "answer_contract_failed"
+        )
+        raise error from exc
 
 
 def _batch_artifact_bounds(path: Path) -> tuple[str, int, int, int]:
@@ -1701,6 +1872,19 @@ def _apply_model_payload(
                     )
                 )
 
+            # A valid exact contract retry supersedes its old failure.
+            # Keep that evidence as history, not an active review gate.
+            previous = audit.get("review_original_error")
+            if (
+                int(audit.get("_realtime_retry_generation") or 0) > 0
+                and isinstance(previous, dict)
+                and previous.get("code") in {"MODEL_CONTRACT_INVALID", "MODEL_NO_RESPONSE"}
+            ):
+                audit["previous_consultation_model_review"] = dict(previous)
+                audit.pop("review_original_error", None)
+                audit.pop("source_markdown_fallback", None)
+                audit.pop("source_markdown_fallback_blocked", None)
+
             def apply_case(
                 target: CleaningDocument,
                 case_id: str,
@@ -2119,7 +2303,15 @@ def _mark_contract_failure(
         document.stage = "model_retry"
         document.error_code = error_code
         document.retryable = False
-    document.error_message = _model_contract_error_message(exc)
+    if isinstance(exc, ConsultationAnswerCheckError):
+        code = getattr(exc, "diagnostic_code", "answer_contract_failed")
+        document.error_message = f"咨询回答核验未通过（脱敏）：{code}"
+        document.audit_json = {
+            **(document.audit_json or {}),
+            "consultation_answer_gate": {"outcome": "review", "reason": code},
+        }
+    else:
+        document.error_message = _model_contract_error_message(exc)
 
 
 def _plan_post_publication_unlocked(session, batch_id: str) -> list[str]:
@@ -2774,11 +2966,15 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                             generation=retry_generation,
                             ordinal=document.sequence,
                         )
+                        checked_payload = _check_live_consultation_answers(
+                            request, payload, client=client, task=task, session=session,
+                            ordinal=document.sequence, generation=retry_generation, item_usage=item_usage,
+                        )
                         _apply_model_payload(
                             document,
                             batch.strategy_code,
                             request,
-                            payload,
+                            checked_payload,
                             session=session,
                             model_name=task.model,
                             prompt_version=task.prompt_version,
@@ -2815,11 +3011,15 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 generation=retry_generation,
                                 ordinal=document.sequence,
                             )
+                            checked_payload = _check_live_consultation_answers(
+                                request, payload, client=client, task=task, session=session,
+                                ordinal=document.sequence, generation=retry_generation, item_usage=item_usage,
+                            )
                             _apply_model_payload(
                                 document,
                                 batch.strategy_code,
                                 request,
-                                payload,
+                                checked_payload,
                                 session=session,
                                 model_name=task.model,
                                 prompt_version=task.prompt_version,
@@ -2859,7 +3059,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                         contract_exc = original_exc
                         repaired = False
                         repair_hint = ""
-                        if isinstance(payload, dict):
+                        if isinstance(payload, dict) and not isinstance(contract_exc, ConsultationAnswerCheckError):
                             if (
                                 batch.strategy_code == "personal_business_consultation"
                                 and str(payload.get("schema_version") or "")
@@ -2869,6 +3069,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                     "只修复 consultation-rag-v1 的 JSON/证据契约；"
                                     "每个案例至少保留 background 与 problem 的可回溯原文证据，"
                                     "retrieval_queries 必须为 3~6 条简体中文问法；"
+                                    "建议是纪要中对具体问题的原文回答，可无行动；查缺漏和错归，不能替会议作答。"
                                     "不要改变事实、不要新增案例或人物。\n"
                                     + _model_contract_retry_hint(contract_exc)
                                 )
@@ -2905,11 +3106,15 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                     generation=retry_generation + 1,
                                     ordinal=document.sequence,
                                 )
+                                checked_payload = _check_live_consultation_answers(
+                                    request, payload, client=client, task=task, session=session,
+                                    ordinal=document.sequence, generation=retry_generation + 1, item_usage=item_usage,
+                                )
                                 _apply_model_payload(
                                     document,
                                     batch.strategy_code,
                                     request,
-                                    payload,
+                                    checked_payload,
                                     session=session,
                                     model_name=task.model,
                                     prompt_version=task.prompt_version,
@@ -2965,8 +3170,13 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                             CleaningOperation.state == "succeeded",
                             CleaningOperation.provider_marker.in_(
                                 [
-                                    f"realtime:{task.id}:{request.item_id}:0",
-                                    f"realtime:{task.id}:{request.item_id}:1",
+                                    f"realtime:{task.id}:{request.item_id}:{generation}"
+                                    for generation in (
+                                        retry_generation, retry_generation + 1,
+                                        retry_generation + 10000, retry_generation + 10001,
+                                        retry_generation + 20000, retry_generation + 20001,
+                                        retry_generation + 30000, retry_generation + 30001,
+                                    )
                                 ]
                             ),
                         )
@@ -4186,15 +4396,22 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                 usage["input_tokens"] += int(item_usage.get("prompt_tokens") or 0)
                 usage["output_tokens"] += int(item_usage.get("completion_tokens") or 0)
                 try:
+                    checked_payload = _check_live_consultation_answers(
+                        request, item["payload"], client=client, task=task, session=session,
+                        ordinal=document.sequence, generation=0, item_usage=item_usage,
+                    )
                     _apply_model_payload(
                         document,
                         batch.strategy_code,
                         request,
-                        item["payload"],
+                        checked_payload,
                         session=session,
                         model_name=task.model,
                         prompt_version=task.prompt_version,
                     )
+                    if batch.strategy_code == "personal_business_consultation":
+                        usage["input_tokens"] += int(item_usage.get("input_tokens") or 0)
+                        usage["output_tokens"] += int(item_usage.get("output_tokens") or 0)
                     _finalize_model_document(document, strategy_code=batch.strategy_code)
                     fallback_applied = _apply_source_markdown_fallback(
                         document,
@@ -4211,6 +4428,13 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             if document.status == "excluded"
                             else ("review" if document.status == "review_required" else "succeeded")
                         ] += 1
+                except (ConsultationAnswerCheckError, ModelPriceWindowError) as exc:
+                    _mark_contract_failure(document, exc, final=True)
+                    _apply_source_markdown_fallback(
+                        document, batch.strategy_code, source_markdown=source_markdown,
+                        source_metadata=source_metadata, source_chunking=source_chunking,
+                    )
+                    counts["review" if document.status == "review_required" else "failed"] += 1
                 except Exception as exc:
                     _mark_contract_failure(document, exc, final=False)
                     retry_hints[document.id] = _model_contract_retry_hint(exc)
@@ -4272,11 +4496,15 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             )
                             if abort_if_model_task_cancelled(expected_status="validating"):
                                 return False
+                            checked_payload = _check_live_consultation_answers(
+                                request, payload, client=client, task=task, session=session,
+                                ordinal=document.sequence, generation=1, item_usage=item_usage,
+                            )
                             _apply_model_payload(
                                 document,
                                 batch.strategy_code,
                                 request,
-                                payload,
+                                checked_payload,
                                 session=session,
                                 model_name=task.model,
                                 prompt_version=task.prompt_version,

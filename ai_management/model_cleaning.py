@@ -273,8 +273,9 @@ case_stage 只能使用：从0到1探索、已有基础未闭环、初步验证�
 每条 evidence_refs 只选输入 source_spans 中真实存在的编号；
 不要把摘要当作引文，也不要把原话标到无关段落。没有原文支撑就不要生成该条。
 每个案例至少有 background 和 problem 的编号。
-新输出：背景、问题和建议的原文都从输入的 source_spans 选编号，先扫原文全部章节，找顾问明确提出的做法（尤其标题带“建议”“行动清单”的章节），再把它们归到案例。原文明确有建议时，全部 case 不能一个 advice 都没有。每个 case 使用 evidence_refs 数组，每项仅有 kind 和 span_id。kind 只能是 background、problem 或 advice。原文、出处由程序从该编号回填，不要复制或改写原句，不要同时输出 evidence。reference_advice 留空。建议要选顾问提的具体做法或已确认的下一步，不要把过去已经发生的动作、背景、目标或理由当成建议。按议题检查是否漏了建议，保留频率、否定、前提；原文没有建议就不选 advice。
-relevant_background/problem_signals 只能写已发生事实，不能把建议、计划或预计结果当事实。
+新输出：背景、问题和建议的原文都从输入的 source_spans 选编号，先扫原文全部章节，找会议中对问题已经给出的回答（也包括解释、判断、原因和取舍），再把它们归到原文中实际回答的案例。原文明确有建议时，全部 case 不能一个 advice 都没有。每个 case 使用 evidence_refs 数组，每项仅有 kind 和 span_id。kind 只能是 background、problem 或 advice。原文、出处由程序从该编号回填，不要复制或改写原句，不要同时输出 evidence。reference_advice 留空。建议就是会议对具体问题的回答，可以没有具体行动；表达不含“建议”也可以，不能由模型代答。只有直接回应提问的解释才算回答；独立背景、目标、已经发生的动作不能充当回答。逐一对照问题原文与回答原文，避免把同页、同块的另一问题的回答错配。保留否定、频率和前提；原文没有回答不选 advice。
+relevant_background/problem_signals 只能写已发生事实的可读文字，不能写原文编号，也不能把回答、计划或预计结果当事实。
+每个案例必须提供能定位问题的 kind=problem 原文编号；背景是辅助信息，只有原文明确佐证才写 relevant_background 并给 kind=background 编号。没有可靠背景就留空，不要为了填字段漏掉问题或借用其他案例的背景。
 retrieval_queries 必须是 3~6 条简体中文用户自然问法，不得输出英文或新增输入不存在的事实。
 模型失败、契约失败或证据校验失败由服务端走整份脱敏源文档兜底；隐私、空正文和明确排除不得自动兜底。
 

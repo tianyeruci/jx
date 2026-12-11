@@ -2831,7 +2831,7 @@ def test_realtime_post_retries_once(service_db, monkeypatch, first_failure):
         }
 
 
-def test_realtime_contract_repair_applies_both_succeeded_operations(service_db, monkeypatch):
+def test_realtime_contract_repair_applies_extraction_and_answer_check_operations(service_db, monkeypatch):
     from ai_management.workers.tasks import model_cleaning as worker
 
     valid_payload = {
@@ -2884,6 +2884,9 @@ def test_realtime_contract_repair_applies_both_succeeded_operations(service_db, 
             metadata_json={"record_type": "consulting_case"},
             chunking_json={},
             audit_json={
+                "_realtime_retry_generation": 2,
+                "review_original_error": {"code": "MODEL_CONTRACT_INVALID", "message": "old failure"},
+                "source_markdown_fallback": {"review_required": True},
                 "model_blocks": {
                     "b0001": "已经有客户基础",
                     "b0002": "销售表达没有形成稳定转化",
@@ -2911,7 +2914,8 @@ def test_realtime_contract_repair_applies_both_succeeded_operations(service_db, 
     responses = iter([invalid_payload, valid_payload])
 
     def fake_realtime_chat(
-        _client, request, *, model, repair_hint="", session, model_task, **_kwargs
+        _client, request, *, model, repair_hint="", session, model_task,
+        generation=0, messages_override=None, **_kwargs
     ):
         from ai_management.cleaning_operations import (
             admit_operation,
@@ -2919,7 +2923,15 @@ def test_realtime_contract_repair_applies_both_succeeded_operations(service_db, 
             prepare_operation,
         )
 
-        generation = 1 if repair_hint else 0
+        if messages_override is None:
+            assert generation == (3 if repair_hint else 2)
+        else:
+            assert generation == 10003
+            check_input = json.loads(messages_override[1]["content"])
+            span_id = next(
+                key for key, value in check_input["source_spans"].items()
+                if value == valid_payload["cases"][0]["reference_advice"][0]
+            )
         operation = prepare_operation(
             session,
             kind="bailian_realtime_call",
@@ -2927,7 +2939,7 @@ def test_realtime_contract_repair_applies_both_succeeded_operations(service_db, 
             owner_type="model_task",
             owner_id=model_task.id,
             batch_id=model_task.batch_id,
-            request_fingerprint=("1" if generation else "0") * 64,
+            request_fingerprint={2: "0", 3: "1", 10003: "2"}[generation] * 64,
             generation=generation,
             ordinal=request.item_id and 1 or 1,
             provider_marker=f"realtime:{model_task.id}:{request.item_id}:{generation}",
@@ -2943,6 +2955,12 @@ def test_realtime_contract_repair_applies_both_succeeded_operations(service_db, 
         )
         admit_operation(session, operation, daily_limit=Decimal("10"))
         mark_succeeded(session, operation, actual_cost=Decimal("0"))
+        if messages_override is not None:
+            assert next(responses, None) is None
+            return {"answers": [{"number": 1, "status": "answered", "span_ids": [span_id],
+                                 "quotes": [check_input["source_spans"][span_id]]}]}, {
+                "input_tokens": 7, "output_tokens": 11,
+            }
         return next(responses), {"input_tokens": 3, "output_tokens": 5}
 
     class FakeClient:
@@ -2965,7 +2983,10 @@ def test_realtime_contract_repair_applies_both_succeeded_operations(service_db, 
             )
         )
         assert document.status == "pending", document.audit_json
-        assert {operation.generation for operation in operations} == {0, 1}
+        assert document.audit_json["previous_consultation_model_review"]["message"] == "old failure"
+        assert "review_original_error" not in document.audit_json
+        assert "source_markdown_fallback" not in document.audit_json
+        assert {operation.generation for operation in operations} == {2, 3, 10003}
         assert all(operation.state == "succeeded" for operation in operations)
         assert all(operation.business_applied_at is not None for operation in operations)
 
