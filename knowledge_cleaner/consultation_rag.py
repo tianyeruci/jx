@@ -182,11 +182,22 @@ def _explicit_question_sections(source_blocks: Mapping[str, str]) -> list[tuple[
     """Return question text and exact raw offsets, including sections sharing a block."""
     source = "\n".join(str(block) for block in source_blocks.values())
     labels = list(_QUESTION_LABEL.finditer(source))
-    return [
-        (label.group("question"), source, label.end(),
-         labels[i + 1].start() if i + 1 < len(labels) else len(source))
-        for i, label in enumerate(labels)
-    ]
+    if not labels:
+        labels = list(re.finditer(r"(?m)^[ \t]*(?P<question>[^\n。！？?]{6,160})[？?][ \t]*$", source))
+    sections = []
+    for i, label in enumerate(labels):
+        end = labels[i + 1].start() if i + 1 < len(labels) else len(source)
+        # A separately numbered closing belongs to the meeting as a whole.
+        # Its statements can refer back to any earlier question.
+        if i == len(labels) - 1:
+            closing = re.compile(
+                r"(?m)^[ \t#]*(?:[一二三四五六七八九十]+|\d{1,2})[、.．]\s*"
+                r"(?:总结|结语|结束语|小结|(?:.{0,8})寄语|行动清单|会后行动)[^。！？?\n]{0,30}$"
+            ).search(source,label.end(),end)
+            if closing:
+                end = closing.start()
+        sections.append((label.group("question"),source,label.end(),end))
+    return sections
 
 
 def _check_explicit_answer_owner(case: ConsultationRagCase, sections: list[tuple[str, str, int, int]]) -> None:
@@ -611,6 +622,22 @@ def _ground_fields(
         case["problem_signals"] = []
 
 
+def _remaining_text(text: str, quotes: list[str]) -> list[tuple[int, int, str]]:
+    """Map unique normalized subquotes to intervals, without hiding repeated phrases."""
+    mask = bytearray(len(text))
+    for q in quotes:
+        if len(q) < 4:
+            continue
+        if text in q:
+            return []
+        start = text.find(q)
+        if start >= 0 and text.find(q, start+1) < 0:
+            mask[start:start+len(q)] = b"1" * len(q)
+    return [(m.start(), m.end(), text[m.start():m.end()])
+            for m in re.finditer(b"\x00+",bytes(mask))
+            if len(re.sub(r"[^\w]", "", text[m.start():m.end()]))>=4]
+
+
 def uncovered_answer_spans(
     source_blocks: Mapping[str, str],
     response: ConsultationRagResponse | Mapping[str, Any],
@@ -653,10 +680,16 @@ def uncovered_answer_spans(
             continue
         norm_text = _normalized(text)
         covered_advice = advice_by_block.get(block_id, []) + advice_by_block.get("", [])
-        if any(norm_text in q or q in norm_text for q in covered_advice if len(q) >= 4):
+        gaps = _remaining_text(norm_text, covered_advice)
+        if not gaps:
             continue
         covered_other = non_advice_by_block.get(block_id, []) + non_advice_by_block.get("", [])
-        if any(norm_text == q or (len(norm_text) >= 6 and norm_text in q) for q in covered_other):
+        other_only = any(norm_text == q or (len(norm_text)>=6 and norm_text in q) for q in covered_other)
+        if other_only and (text.endswith(("？","?")) or re.match(r"^(?:问[题一二三四五六七八九十0-9]*[：:]|如何|怎么|怎样)",text)):
+            continue
+        if other_only and not (re.search(r"建议|应当|应该|需要|可以|必须|务必|不宜|不得|不要",text)
+                               or _JUDGMENT_ANSWER_CUE.search(text) or _DIRECT_ANSWER.search(text)
+                               or _scoped_list_quote(span_id,spans) is not None):
             continue
         is_answer_like = bool(
             _ACTION_CUE.search(text)
@@ -664,7 +697,7 @@ def uncovered_answer_spans(
             or _JUDGMENT_ANSWER_CUE.search(text)
             or _scoped_list_quote(span_id, spans) is not None
         )
-        if not is_answer_like:
+        if not is_answer_like and not (len(gaps)>1 or gaps[0][2]!=norm_text):
             continue
         if _BACKGROUND_FACT_RE.search(text) and not (
             _ACTION_CUE.search(text) or _JUDGMENT_ANSWER_CUE.search(text) or _DIRECT_ANSWER.search(text)
@@ -760,7 +793,8 @@ def validate_consultation_rag_response(
             primary_problem=case.primary_problem,
             problem_category=case.problem_category,
         )
-        serialized = response.model_dump_json()
+        # The fixed protocol version is never user content or published.
+        serialized = response.model_dump_json(exclude={'schema_version'})
         for token in sensitive_tokens:
             if token and token.casefold() in serialized.casefold():
                 raise ValueError("咨询案例模型结果仍包含受保护身份")

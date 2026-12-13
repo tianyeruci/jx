@@ -107,7 +107,8 @@ def test_remote_acceptance_generates_all_controlled_catalog_and_raw_inputs():
         "raw_synthetic",
     ):
         assert f'"{case_id}":' in source
-    assert "if case_id not in generated" in source
+    assert "if case_id not in runner.generated_paths" in source
+    assert "paths.update(runner.generated_paths)" in source
     assert "consult_safe_multi_docx" in source
     assert "consult_safe_multi_pdf_three" in source
     assert '"min_succeeded_items": 1' in source

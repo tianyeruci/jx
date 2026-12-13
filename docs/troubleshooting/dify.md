@@ -231,3 +231,15 @@
 - 预防：Dify 验收报告固定拆分“发布状态”“jx App Key 映射”“本地终态”“远端索引/Metadata 回读”四项；没有全量回读证据时只能写“抽样通过”，不能写“全量一致”。
 - 证据：`var/reports/20260820-qwen-activity/full_remote_metadata_parity.safe.json`、`knowledge_cleaner/dify.py::DifyKnowledgeClient.get_document`。
 - 最后验证：2026-08-20。
+
+## DIFY-022 过滤检索和无过滤结果完全相同
+
+- 适用：Dify 知识库测试检索和商业顾问案例检索的结果核对。
+- 触发：正向条件和不存在的记录类型返回相同候选。
+- 根因：本次 YS 版本的测试接口将请求解析为 HitTestingPayload。其 RetrievalModel 没有元数据过滤字段，序列化时丢弃该字段。
+- 解决：先核对文档是否启用、索引是否完成、record_type 是否正确。用商业顾问的 DatasetRetrieval.get_metadata_filter_condition 生成允许列表，再交给 RetrievalService.retrieve。
+- 非解决：不能把测试接口无过滤的结果当成案例丢失，也不能在允许列表为空时改用无过滤查询。
+- 验证：正反条件在测试接口均返回 17 项，经运行时过滤后分别匹配五篇和零篇。核对返回全部落在允许列表中。此项不能替代完整聊天回复验收。
+- 预防：检索验收加入不存在的元数据值作为负对照，只记录命中数和名次。
+- 证据：Dify 测试接口的请求参数定义与运行时元数据过滤结果对照。
+- 最后验证：2026-12-13。

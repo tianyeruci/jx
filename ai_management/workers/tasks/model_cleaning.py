@@ -734,6 +734,7 @@ def _backfill_uncovered_consultation_answers(
     generation: int,
     item_usage: dict[str, int],
     coverage_warnings: list[str] | None = None,
+    sections=None,
 ) -> dict[str, Any]:
     """Stage 4: single bounded pass (generation 80000+g) to assign missed answer spans.
 
@@ -741,29 +742,57 @@ def _backfill_uncovered_consultation_answers(
     span IDs in ``coverage_warnings`` and publish without blocking.
     """
     uncovered = uncovered_answer_spans(request.blocks, verified)
+    owners = {}
+    if sections:
+        owners = {k: i for i,part in enumerate(sections,1) for k in part.sources}
+        # Recompute on the actual answer interval. Inventory and the header
+        # joined to it by the PDF reader are outside the reviewed quotation.
+        answered = {
+            (bid, ev.quote) for case in verified.cases for ev in case.evidence
+            if ev.kind == "advice" for bid in ev.source_block_ids
+        }
+        uncovered = [
+            sid for part in sections for sid, text in part.sources.items()
+            if (sid.split(":")[0], text) not in answered
+            and not text.endswith(("？", "?")) and len(text) >= 4
+        ]
     if not uncovered:
         return verified.model_dump(mode="json")
     all_spans = {
         key: text for key, (_, text) in consultation_source_spans(request.blocks).items()
     }
+    if sections:
+        for part in sections:
+            all_spans.update(part.sources)
     candidates = {sid: all_spans[sid] for sid in uncovered[:24] if sid in all_spans}
+    keys = list(all_spans)
+    context = {}
+    for sid in candidates:
+        pos = keys.index(sid)
+        context[sid] = {
+            "nearby": {k: all_spans[k] for k in keys[max(0,pos-2):pos+3]
+                       if not owners or owners.get(k)==owners[sid]},
+            "section_number": owners.get(sid),
+        }
     overflow = list(uncovered[24:])
     questions = [
-        {"number": i, "question": case.primary_problem}
+        {"number": i, "question": case.primary_problem, "existing": case.reference_advice}
         for i, case in enumerate(verified.cases, start=1)
     ]
     backfill_messages = [
         {"role": "system", "content": (
             '你是咨询会议遗漏回答核查员。核对 uncovered 中每条原文是否确实直接回答了 questions 中的某个核心问题。'
             '判断、诊断、解释、做法、策略或下一步行动均算回答；纯鼓劲/鼓励语、背景现状、已有产品盘点或纯标题不算回答。'
-            '若确实回应某题，返回唯一最直接的 number 和该原文内的连续原文 quote；否则填 null。'
+            '结合context相邻片段、已有回答和所属章节核对，示例与细则归入同一主题。'
+            '返回唯一最直接的number和仅属于遗漏部分的连续原文quote，不要重复existing；'
+            '确认非回答时返回{"reason":"background|heading|encouragement|question|unrelated"}，不确定填null。'
             '严禁编造或重复归给多题。只输出 JSON 对象：'
             '{"decisions":{"原文编号":{"number":1,"quote":"连续原文"}或null}}。每个传入编号恰好一次。'
         )},
         {
             "role": "user",
             "content": json.dumps(
-                {"questions": questions, "uncovered": candidates},
+                {"questions": questions, "uncovered": candidates, "context": context},
                 ensure_ascii=False,
                 sort_keys=True,
             ),
@@ -788,7 +817,9 @@ def _backfill_uncovered_consultation_answers(
                 unresolved.append(sid)
                 continue
             decision = decisions[sid]
-            if decision is None:
+            if isinstance(decision,dict) and set(decision)=={"reason"} and decision["reason"] in (
+                "background","heading","encouragement","question","unrelated"
+            ):
                 adjudicated_null.add(sid)
                 continue
             if not isinstance(decision, dict):
@@ -808,6 +839,8 @@ def _backfill_uncovered_consultation_answers(
             ):
                 unresolved.append(sid)
                 continue
+            if owners and owners.get(sid)!=target_num:
+                raise ConsultationAnswerCheckError("咨询回答归属冲突")
             block_id = sid.split(":", 1)[0]
             target_case = payload_dict["cases"][target_num - 1]
             existing_advice = [
@@ -828,11 +861,13 @@ def _backfill_uncovered_consultation_answers(
                     candidate_payload, source_blocks=request.blocks,
                 )
                 payload_dict = revalidated.model_dump(mode="json")
-            except ValueError:
+            except ValueError as exc:
+                if any(k in str(exc) for k in ("归给多个","另一个","否定","出处与原文不符")):
+                    raise ConsultationAnswerCheckError("咨询回答归属冲突") from exc
                 unresolved.append(sid)
         still_uncovered = [
             sid for sid in uncovered_answer_spans(request.blocks, payload_dict)
-            if sid not in adjudicated_null
+            if sid not in adjudicated_null and (not sections or sid in candidates)
         ]
         for sid in unresolved:
             if sid not in still_uncovered and sid not in adjudicated_null:
@@ -840,7 +875,7 @@ def _backfill_uncovered_consultation_answers(
         if still_uncovered and coverage_warnings is not None:
             coverage_warnings.extend(still_uncovered)
         return payload_dict
-    except (LeaseLost, ModelPriceWindowError):
+    except (LeaseLost, ModelPriceWindowError, ConsultationAnswerCheckError):
         raise
     except Exception:
         if coverage_warnings is not None:
@@ -863,6 +898,22 @@ def _check_live_consultation_answers(
     if (request.strategy_code != "personal_business_consultation"
             or str(payload.get("schema_version") or "") != "consultation-rag-v1"):
         return payload
+    from knowledge_cleaner.consultation_outline import assemble, make_outline, review_messages
+
+    sections = make_outline(request.blocks)
+    if sections:
+        checked, usage = _realtime_chat(
+            client,request,model=task.model,session=session,model_task=task,
+            generation=10000+generation,ordinal=ordinal,messages_override=review_messages(sections),
+        )
+        for key,count in usage.items():
+            item_usage[key]=int(item_usage.get(key) or 0)+count
+        verified=assemble(sections,payload,checked,request.blocks)
+        return _backfill_uncovered_consultation_answers(
+            verified, request, client=client, task=task, session=session,
+            ordinal=ordinal,generation=generation,item_usage=item_usage,
+            coverage_warnings=coverage_warnings,sections=sections,
+        )
     if consultation_answers_are_explicitly_bound(payload, request.blocks):
         verified_fast = validate_consultation_rag_response(
             payload, source_blocks=request.blocks,
@@ -1480,7 +1531,8 @@ def _model_contract_retry_hint(exc: Exception) -> str:
             )
     if "无法回溯的证据引用" in message:
         return (
-            "逐条核对 evidence：quote 必须来自 source_block_ids 声明的原文段落，不能填总结句。"
+            "逐条核对 evidence.quote，必须逐字引用 source_block_ids 对应的连续原文，不能填总结句。"
+            "使用 evidence_refs 时只选对应原文编号，不要另写引文。"
             "没有可定位的背景和问题原文，不输出该案例；不要补写原文中不存在的引文。"
         )
     if "完整覆盖" in message:

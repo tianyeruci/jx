@@ -336,7 +336,7 @@ def test_coverage_stage4_backfill_80000_handles_assignment_null_and_warning_with
     assert blocks["b0004"] in result["cases"][0]["reference_advice"]
     assert blocks["b0005"] not in result["cases"][0]["reference_advice"]
     assert blocks["b0006"] not in result["cases"][0]["reference_advice"]
-    assert coverage_warnings == []
+    assert coverage_warnings == ["b0005:1"]  # null is not evidence of exclusion
 
     # When Stage 4 fails, warn with span IDs only and do NOT block publication
     class FailingStage4Client:
