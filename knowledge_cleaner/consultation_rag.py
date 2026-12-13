@@ -57,8 +57,8 @@ class ConsultationRagCase(BaseModel):
     relevant_background: list[str] = Field(default_factory=list, max_length=10)
     problem_signals: list[str] = Field(default_factory=list, max_length=10)
     retrieval_queries: list[str] = Field(min_length=3, max_length=6)
-    reference_advice: list[str] = Field(default_factory=list, max_length=10)
-    evidence: list[ConsultationRagEvidence] = Field(min_length=1, max_length=20)
+    reference_advice: list[str] = Field(default_factory=list, max_length=24)
+    evidence: list[ConsultationRagEvidence] = Field(min_length=1, max_length=40)
 
 
 class ConsultationRagResponse(BaseModel):
@@ -133,6 +133,31 @@ _ACTION_CUE = re.compile(
     r"扩大|增加|减少|准备|选取|建立|保留|验证|不要|不得|安排|坚持|限制|集中|聚焦|分开"
 )
 _NO_ACTION = re.compile(r"(?:未|没有)(?:给出|讨论|记录|形成|提出)(?:任何)?(?:建议|后续|行动)")
+_JUDGMENT_ANSWER_CUE = re.compile(
+    r"(?:核心短板在于|缺少闭环|不再是.{0,8}小白|需要强化|是时候用|着重突破|"
+    r"具备.{0,12}潜质|价值出口|价值传递|短板在于|问题在于|关键在于|原因在于)"
+)
+_HEADING_SPAN_RE = re.compile(
+    r"^(?:#{1,6}\s*|[一二三四五六七八九十]+[、.．]|第[一二三四五六七八九十0-9]+[章节部分])"
+)
+_SHORT_LEAD_RE = re.compile(
+    r"^(?:[\u4e00-\u9fff]{1,8}(?:指出|强调|建议|总结|说明)|现有产品|牢记最重要的\d+件事|"
+    r"补充机制与运营细节|完善社群权益|完善社群权益，包括|公众号菜单栏建议|朋友圈展示节奏建议为|"
+    r"每周更新频次可参考|后端建议产品|建议|问题)[：:,，]?$"
+)
+_PURE_ENCOURAGEMENT_RE = re.compile(
+    r"(?:别再犹豫|现在就是最好的时机|加油|相信(?:你|自己)|一定可以|你可以的|完全可以打造出属于自己)"
+)
+_BACKGROUND_FACT_RE = re.compile(
+    r"^(?:[\u4e00-\u9fff]{1,6}已拥有|客户(?:已有|目前|正在)|现有产品|目前经营|历史原创|曾经)"
+)
+_INVENTORY_LEAD_RE = re.compile(r"^(?:现有|目前|当前|已有)(?:产品|服务|业务|课程|项目)[：:]?$")
+_QUERY_NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
+_QUERY_PROPER_NOUN_RE = re.compile(
+    r"(?:小红书|抖音|快手|B站|知乎|微博|视频号|淘宝|拼多多|亚马逊|TikTok|"
+    r"\b(?:SOP|KPI|OKR|ROI|CRM|SaaS|ERP)\b)",
+    re.I,
+)
 
 
 _NUMBERED_SECTION = re.compile(
@@ -203,52 +228,121 @@ def _source_has_explicit_advice(source_blocks: Mapping[str, str]) -> bool:
     return False
 
 
-def consultation_source_spans(source_blocks: Mapping[str, str]) -> dict[str, tuple[str, str]]:
-    """Deterministically number verbatim sentences inside source blocks."""
+_LIST_ITEM_PREFIX = re.compile(r"^\s*(?:[-*+•·▪●])\s+")
+_LINE_BREAK_START = re.compile(
+    r"^\s*(?:[-*+•·▪●]\s+|#{1,6}\s+|\d+[.、）)]\s*|[一二三四五六七八九十]+[、.．])"
+)
+_LINE_BREAK_END = re.compile(r"[。！？；：:]$")
+
+
+def _split_line_to_spans(
+    block_id: str,
+    text: str,
+    *,
+    start_part: int,
+) -> tuple[list[tuple[str, str]], int]:
+    """Split a single whitespace-collapsed line into numbered spans."""
+    part = start_part
+    line_start, line_part = 0, 0
+    out: list[tuple[str, str]] = []
+    for boundary in re.finditer(r"[。！？；：]", text):
+        end = boundary.end()
+        sentence = text[line_start:end]
+        if len(sentence) < 12:
+            continue
+        if sentence.endswith("：") and (
+            len(sentence) < 20 or _OMITTED_NEGATION.search(sentence[:-1])
+            or re.search(r"不(?:建议|应|宜)|不要|不得", sentence)
+        ):
+            continue
+        part += 1
+        line_part += 1
+        out.append((f"{block_id}:{part}", sentence))
+        line_start = end
+    tail = text[line_start:]
+    if tail and len(tail) < 6 and line_part:
+        prev_key, prev_text = out[-1]
+        out[-1] = (prev_key, prev_text + tail)
+    elif tail:
+        part += 1
+        out.append((f"{block_id}:{part}", tail))
+    return out, part
+
+
+def consultation_source_spans(
+    source_blocks: Mapping[str, str],
+    *,
+    version: int = 2,
+) -> dict[str, tuple[str, str]]:
+    """Deterministically number verbatim sentences inside source blocks.
+
+    ``version=2`` (default for new contract runs) splits by blank lines,
+    headings, and Markdown/numbered list items first while still joining
+    layout-only mid-sentence wraps, then splits long lines by sentence
+    punctuation.  ``version=1`` preserves the legacy flattened-block numbering
+    for historical replay compatibility.
+    """
+    if version not in (1, 2):
+        raise ValueError(f"不支持的 consultation_source_spans 版本: {version}")
     spans: dict[str, tuple[str, str]] = {}
     for block_id, value in source_blocks.items():
-        # Collapse layout-only wrapping; punctuation and negation are retained.
-        source = re.sub(r"\s+", "", str(value))
-        start, part = 0, 0
-        for boundary in re.finditer(r"[。！？；：]", source):
-            end = boundary.end()
-            sentence = source[start:end]
-            if len(sentence) < 12:
+        if version == 1:
+            source = re.sub(r"\s+", "", str(value))
+            items, _ = _split_line_to_spans(block_id, source, start_part=0)
+            for key, sentence in items:
+                spans[key] = (block_id, sentence)
+            continue
+        logical_lines: list[str] = []
+        for raw_line in re.split(r"\r?\n", str(value)):
+            trimmed = raw_line.strip()
+            if not trimmed:
+                logical_lines.append("")
                 continue
-            if sentence.endswith("：") and (
-                len(sentence) < 20 or _OMITTED_NEGATION.search(sentence[:-1])
-                or re.search(r"不(?:建议|应|宜)|不要|不得", sentence)
+            starts_new = bool(_LINE_BREAK_START.match(trimmed))
+            cleaned = _LIST_ITEM_PREFIX.sub("", trimmed)
+            collapsed = re.sub(r"\s+", "", cleaned)
+            if not collapsed:
+                continue
+            if (
+                logical_lines
+                and logical_lines[-1]
+                and not starts_new
+                and not _LINE_BREAK_END.search(logical_lines[-1])
             ):
+                logical_lines[-1] += collapsed
+            else:
+                logical_lines.append(collapsed)
+        part = 0
+        for line in logical_lines:
+            if not line:
                 continue
-            part += 1
-            spans[f"{block_id}:{part}"] = (block_id, sentence)
-            start = end
-        tail = source[start:]
-        if tail and len(tail) < 6 and part:
-            key = f"{block_id}:{part}"
-            spans[key] = (block_id, spans[key][1] + tail)
-        elif tail:
-            spans[f"{block_id}:{part + 1}"] = (block_id, tail)
+            items, part = _split_line_to_spans(block_id, line, start_part=part)
+            for key, sentence in items:
+                spans[key] = (block_id, sentence)
     return spans
 
 
 def _materialize_evidence_refs(
-    payload: Mapping[str, Any], source_blocks: Mapping[str, str],
+    payload: Mapping[str, Any],
+    source_blocks: Mapping[str, str],
+    *,
+    span_version: int = 2,
 ) -> dict[str, Any]:
     """Use source text, never let the model pair a quote with a made-up summary."""
     normalized = dict(payload)
     raw = normalized.get("cases")
     if not isinstance(raw, list):
         return normalized
-    spans = consultation_source_spans(source_blocks)
+    spans = consultation_source_spans(source_blocks, version=span_version)
     cases: list[Any] = []
+    advice_span_owner: dict[str, int] = {}
     for index, original in enumerate(raw, start=1):
         if not isinstance(original, dict) or "evidence_refs" not in original:
             cases.append(original)
             continue
         case = dict(original)
         refs = case.pop("evidence_refs")
-        if not isinstance(refs, list) or len(refs) > 20 or case.get("evidence"):
+        if not isinstance(refs, list) or len(refs) > 40 or case.get("evidence"):
             raise ValueError(f"咨询案例{index}原文编号结构无效")
         evidence = []
         seen: set[tuple[str, str]] = set()
@@ -263,9 +357,14 @@ def _materialize_evidence_refs(
             if (kind, span_id) in seen:
                 continue
             seen.add((kind, span_id))
+            if kind == "advice":
+                prev_owner = advice_span_owner.get(span_id)
+                if prev_owner is not None and prev_owner != index:
+                    raise ValueError("同一回答被归给多个案例，归属不明确")
+                advice_span_owner[span_id] = index
             block, quote = spans[span_id]
             if kind == "advice" and (
-                (not _ACTION_CUE.search(quote) and not _DIRECT_ANSWER.search(quote))
+                (not _ACTION_CUE.search(quote) and not _DIRECT_ANSWER.search(quote) and not _JUDGMENT_ANSWER_CUE.search(quote))
                 or _NO_ACTION.search(quote)
             ):
                 from .consultation_advice import _scoped_list_quote
@@ -358,12 +457,230 @@ def _public_consultation_facts(
     return list(dict.fromkeys(facts))
 
 
+def _assert_single_owner(cases: list[ConsultationRagCase]) -> None:
+    """Reject any advice quote claimed by more than one case."""
+    seen: list[tuple[int, str, str]] = []
+    for case_index, case in enumerate(cases, start=1):
+        for item in case.evidence:
+            if item.kind != "advice":
+                continue
+            norm = _normalized(item.quote)
+            if not norm:
+                continue
+            blocks = item.source_block_ids or [""]
+            for block_id in blocks:
+                for prev_case, prev_block, prev_norm in seen:
+                    if prev_case == case_index:
+                        continue
+                    if block_id and prev_block and block_id == prev_block:
+                        if norm == prev_norm or (
+                            min(len(norm), len(prev_norm)) >= 8
+                            and (norm in prev_norm or prev_norm in norm)
+                        ):
+                            raise ValueError("同一回答被归给多个案例，归属不明确")
+                    elif norm == prev_norm:
+                        raise ValueError("同一回答被归给多个案例，归属不明确")
+                seen.append((case_index, block_id, norm))
+
+
+def _filter_retrieval_queries(
+    queries: list[str],
+    source_text: str,
+    *,
+    primary_problem: str,
+    problem_category: str,
+) -> list[str]:
+    """Drop retrieval queries that introduce numbers or proper nouns absent from source."""
+    source_norm = _normalized(source_text)
+    source_fold = source_text.casefold()
+    kept: list[str] = []
+    for raw in queries:
+        query = raw.strip()
+        if not query or _PUBLIC_SOURCE_LOCATOR.search(query):
+            continue
+        nums = _QUERY_NUM_RE.findall(query)
+        if any(num not in source_norm for num in nums):
+            continue
+        nouns = _QUERY_PROPER_NOUN_RE.findall(query)
+        if any(noun.casefold() not in source_fold for noun in nouns):
+            continue
+        if query not in kept:
+            kept.append(query)
+    if len(kept) < 3:
+        clean_problem = primary_problem.strip().rstrip("？?。！!")
+        fallbacks = [
+            f"{clean_problem}怎么办",
+            f"{problem_category}方面遇到类似情况如何处理",
+            f"{clean_problem}有哪些实操思路",
+        ]
+        for fb in fallbacks:
+            if len(kept) >= 3:
+                break
+            if fb not in kept:
+                kept.append(fb)
+    return kept[:6]
+
+
+def _ground_fields(
+    case: dict[str, Any],
+    *,
+    field_support: Mapping[str, Any] | None,
+    spans: Mapping[str, tuple[str, str]],
+    advice_span_ids: set[str],
+    used_primary_problems: list[str] | None = None,
+) -> None:
+    """Enforce source-span grounding for primary_problem, background, and problem_signals.
+
+    Fail-safe: if field_support is missing or malformed, drop background and
+    problem_signals and fall back primary_problem to the case's verified
+    problem quote without blocking publication.
+    """
+    problem_quotes = [
+        str(item.get("quote") or "").strip()
+        for item in case.get("evidence") or []
+        if isinstance(item, dict) and item.get("kind") == "problem" and str(item.get("quote") or "").strip()
+    ]
+    fallback_problem = next((q for q in problem_quotes if len(q) >= 10), "")
+    if not fallback_problem and problem_quotes:
+        joined = "；".join(problem_quotes)
+        fallback_problem = joined if len(joined) >= 10 else f"{joined}（待进一步明确问题）"
+
+    def _safe_set_primary_problem(candidate: str) -> None:
+        if not candidate:
+            return
+        trimmed = candidate[:500]
+        if used_primary_problems is not None:
+            cand_set = set(trimmed)
+            if any(
+                cand_set and set(prev) and len(cand_set & set(prev)) / max(1, len(cand_set | set(prev))) >= 0.80
+                for prev in used_primary_problems
+            ):
+                return
+        case["primary_problem"] = trimmed
+
+    if not isinstance(field_support, Mapping):
+        case["relevant_background"] = []
+        case["problem_signals"] = []
+        _safe_set_primary_problem(fallback_problem)
+        if used_primary_problems is not None:
+            used_primary_problems.append(str(case.get("primary_problem") or ""))
+        return
+
+    def _valid_support_ids(raw_ids: Any, *, factual_only: bool, problem_signal: bool = False) -> list[str]:
+        if not isinstance(raw_ids, list):
+            return []
+        valid: list[str] = []
+        for sid in raw_ids:
+            if not isinstance(sid, str) or sid not in spans:
+                continue
+            text = spans[sid][1]
+            if factual_only and sid in advice_span_ids and not _is_factual(text, problem_signal=problem_signal):
+                continue
+            valid.append(sid)
+        return valid
+
+    # 1. primary_problem
+    pp_ids = _valid_support_ids(field_support.get("primary_problem_span_ids"), factual_only=False)
+    if not pp_ids:
+        _safe_set_primary_problem(fallback_problem)
+    if used_primary_problems is not None:
+        used_primary_problems.append(str(case.get("primary_problem") or ""))
+
+    # 2. relevant_background
+    bg_items = list(case.get("relevant_background") or [])
+    bg_support = field_support.get("background_support")
+    if isinstance(bg_support, list) and len(bg_support) == len(bg_items):
+        case["relevant_background"] = [
+            item
+            for item, sup in zip(bg_items, bg_support)
+            if _valid_support_ids(sup, factual_only=True, problem_signal=False)
+        ]
+    else:
+        case["relevant_background"] = []
+
+    # 3. problem_signals
+    sig_items = list(case.get("problem_signals") or [])
+    sig_support = field_support.get("problem_signal_support")
+    if isinstance(sig_support, list) and len(sig_support) == len(sig_items):
+        case["problem_signals"] = [
+            item
+            for item, sup in zip(sig_items, sig_support)
+            if _valid_support_ids(sup, factual_only=True, problem_signal=True)
+        ]
+    else:
+        case["problem_signals"] = []
+
+
+def uncovered_answer_spans(
+    source_blocks: Mapping[str, str],
+    response: ConsultationRagResponse | Mapping[str, Any],
+    *,
+    span_version: int = 2,
+) -> list[str]:
+    """Return answer-like source span IDs not yet covered by any case's advice."""
+    from .consultation_advice import _scoped_list_quote
+
+    spans = consultation_source_spans(source_blocks, version=span_version)
+    cases = response.cases if isinstance(response, ConsultationRagResponse) else (response.get("cases") or [])
+    advice_by_block: dict[str, list[str]] = {}
+    non_advice_by_block: dict[str, list[str]] = {}
+    for case in cases:
+        evidences = case.evidence if isinstance(case, ConsultationRagCase) else (case.get("evidence") or [])
+        for ev in evidences:
+            kind = ev.kind if isinstance(ev, ConsultationRagEvidence) else ev.get("kind")
+            quote = ev.quote if isinstance(ev, ConsultationRagEvidence) else str(ev.get("quote") or "")
+            blocks = ev.source_block_ids if isinstance(ev, ConsultationRagEvidence) else (ev.get("source_block_ids") or [])
+            norm = _normalized(quote)
+            if not norm:
+                continue
+            target = advice_by_block if kind == "advice" else non_advice_by_block
+            for bid in blocks or [""]:
+                target.setdefault(bid, []).append(norm)
+
+    uncovered: list[str] = []
+    for span_id, (block_id, text) in spans.items():
+        if len(text) < 4:
+            continue
+        if _HEADING_SPAN_RE.search(text) or _SHORT_LEAD_RE.fullmatch(text):
+            continue
+        if _standalone_goal(text) or _NO_ACTION.search(text):
+            continue
+        if _PURE_ENCOURAGEMENT_RE.search(text) and not (
+            _JUDGMENT_ANSWER_CUE.search(text)
+            or _EXPLICIT_ADVICE.search(text)
+            or _DIRECT_ANSWER.search(text)
+        ):
+            continue
+        norm_text = _normalized(text)
+        covered_advice = advice_by_block.get(block_id, []) + advice_by_block.get("", [])
+        if any(norm_text in q or q in norm_text for q in covered_advice if len(q) >= 4):
+            continue
+        covered_other = non_advice_by_block.get(block_id, []) + non_advice_by_block.get("", [])
+        if any(norm_text == q or (len(norm_text) >= 6 and norm_text in q) for q in covered_other):
+            continue
+        is_answer_like = bool(
+            _ACTION_CUE.search(text)
+            or _DIRECT_ANSWER.search(text)
+            or _JUDGMENT_ANSWER_CUE.search(text)
+            or _scoped_list_quote(span_id, spans) is not None
+        )
+        if not is_answer_like:
+            continue
+        if _BACKGROUND_FACT_RE.search(text) and not (
+            _ACTION_CUE.search(text) or _JUDGMENT_ANSWER_CUE.search(text) or _DIRECT_ANSWER.search(text)
+        ):
+            continue
+        uncovered.append(span_id)
+    return uncovered
+
+
 def validate_consultation_rag_response(
     payload: Mapping[str, Any],
     *,
     source_blocks: Mapping[str, str],
     sensitive_tokens: tuple[str, ...] = (),
     _allow_missing_answers: bool = False,
+    span_version: int = 2,
 ) -> ConsultationRagResponse:
     """Validate structure, evidence coverage and semantic safety.
 
@@ -373,11 +690,11 @@ def validate_consultation_rag_response(
     """
 
     response = ConsultationRagResponse.model_validate(
-        _normalize_model_payload(_materialize_evidence_refs(payload, source_blocks))
+        _normalize_model_payload(_materialize_evidence_refs(payload, source_blocks, span_version=span_version))
     )
     source = "\n\n".join(str(value) for value in source_blocks.values())
     question_sections = _explicit_question_sections(source_blocks)
-    public_spans = consultation_source_spans(source_blocks)
+    public_spans = consultation_source_spans(source_blocks, version=span_version)
     for index, case in enumerate(response.cases, start=1):
         if not all(_contains_chinese(query) for query in case.retrieval_queries):
             raise ValueError(f"咨询案例{index}的retrieval_queries必须为中文自然问法")
@@ -432,15 +749,22 @@ def validate_consultation_rag_response(
         if any(_normalized(item) not in {_normalized(q) for q in advice_quotes}
                for item in case.reference_advice):
             raise ValueError(f"咨询案例{index}建议缺少对应的原文引用")
-        if len(advice_quotes) > 10:
-            raise ValueError(f"咨询案例{index}建议超过十条，请合并重复建议")
+        if len(advice_quotes) > 24:
+            raise ValueError(f"咨询案例{index}建议超过上限，请合并重复建议")
         # One authoritative field: the displayed advice is the verified quote,
         # never a separately generated paraphrase that can contradict it.
         case.reference_advice = advice_quotes
+        case.retrieval_queries = _filter_retrieval_queries(
+            case.retrieval_queries,
+            source,
+            primary_problem=case.primary_problem,
+            problem_category=case.problem_category,
+        )
         serialized = response.model_dump_json()
         for token in sensitive_tokens:
             if token and token.casefold() in serialized.casefold():
                 raise ValueError("咨询案例模型结果仍包含受保护身份")
+    _assert_single_owner(response.cases)
     if (not _allow_missing_answers and not any(case.reference_advice for case in response.cases)
             and _source_has_explicit_advice(source_blocks)):
         raise ValueError("原文有明确建议线索，但清洗结果无建议引用")
@@ -508,6 +832,35 @@ def _only_repeats_goal(question: str, quote: str) -> bool:
     return _standalone_goal(quote) and not _asks_goal_value(question)
 
 
+def _inventory_fact_span_ids(
+    source_blocks: Mapping[str, str],
+    spans: Mapping[str, tuple[str, str]],
+) -> set[str]:
+    """Identify factual inventory spans immediately following an inventory lead-in (e.g. '现有产品：')."""
+    entries = list(source_blocks.items())
+    inventory_blocks: set[str] = set()
+    for idx, (bid, val) in enumerate(entries):
+        text = re.sub(r"\s+", "", str(val))
+        if _INVENTORY_LEAD_RE.fullmatch(text):
+            inventory_blocks.add(bid)
+            if idx + 1 < len(entries):
+                inventory_blocks.add(entries[idx + 1][0])
+    out: set[str] = set()
+    for sid, (bid, text) in spans.items():
+        if bid not in inventory_blocks:
+            continue
+        if _INVENTORY_LEAD_RE.fullmatch(text):
+            out.add(sid)
+            continue
+        if not (
+            _ACTION_CUE.search(text)
+            or _DIRECT_ANSWER.search(text)
+            or _JUDGMENT_ANSWER_CUE.search(text)
+        ):
+            out.add(sid)
+    return out
+
+
 def consultation_answer_check_prompt(
     payload: Mapping[str, Any], source_blocks: Mapping[str, str],
 ) -> tuple[str, dict[str, Any]]:
@@ -515,30 +868,46 @@ def consultation_answer_check_prompt(
     cases = payload.get("cases")
     if not isinstance(cases, list) or not 1 <= len(cases) <= 8:
         raise ValueError("咨询案例结构无效")
-    source_spans = {key: text for key, (_, text) in consultation_source_spans(source_blocks).items()}
+    raw_spans = consultation_source_spans(source_blocks)
+    source_spans = {key: text for key, (_, text) in raw_spans.items()}
     goal_spans = {key: text for key, text in source_spans.items() if _standalone_goal(text)}
-    answer_spans = {key: text for key, text in source_spans.items() if key not in goal_spans}
+    inventory_ids = _inventory_fact_span_ids(source_blocks, raw_spans)
+    answer_spans = {
+        key: text for key, text in source_spans.items()
+        if key not in goal_spans and key not in inventory_ids
+    }
     questions = []
     for i, case in enumerate(cases, 1):
         problem = case.get("primary_problem") if isinstance(case, dict) else None
         if not isinstance(problem, str) or not 10 <= len(problem.strip()) <= 500:
             raise ValueError("咨询案例问题不合规")
+        excluded_ids = sorted(inventory_ids | (set() if _asks_goal_value(problem) else set(goal_spans)))
         questions.append({
             "number": i,
             "question": problem,
-            "not_answer_span_ids": [] if _asks_goal_value(problem) else list(goal_spans),
+            "relevant_background": list(case.get("relevant_background") or []),
+            "problem_signals": list(case.get("problem_signals") or []),
+            "not_answer_span_ids": excluded_ids,
             **({"goal_source_spans": goal_spans} if _asks_goal_value(problem) and goal_spans else {}),
         })
     system = (
         '你是咨询会议原文核验员，只输出 JSON：{"answers":[{"number":1,'
-        ' "status":"answered","evidence":[{"span_id":"b0001:1","quote":"连续原文"}]}]}。'
+        ' "status":"answered","evidence":[{"span_id":"b0001:1","quote":"连续原文"}],'
+        ' "field_support":{"primary_problem_span_ids":["b0002:1"],'
+        ' "background_support":[["b0001:1"]],"problem_signal_support":[["b0002:1"]]}}]}。'
         '每个传入问题恰好一项。只找会议当中确实回应这个问题的原文，不知道就填 uncertain；'
-        '只有确无对应回答才填 unanswered。解释、原因、判断、取舍可以不含行动；'
-        '提问、愿望、背景、已经做过的事不能单独算回答。逐个核实题意、前后文和对象，'
-        '相同页码或段落不代表同一问题。answered 必须有对应的原文编号；'
+        '只有确无对应回答才填 unanswered。解释、原因、判断、取舍可以不含行动（均算回答）；'
+        '纯鼓劲/鼓励语（如“别再犹豫”“现在就是最好的时机”）、提问、愿望、背景、已经做过的事不算回答。'
+        '逐个核实题意、前后文和对象，相同页码或段落不代表同一问题。answered 必须有对应的原文编号；'
         '每条 evidence 同时给 span_id 和 quote，quote 是这个编号里的最短完整原文回答，必须连续引用。'
+        '同一问题下若有多个具体做法、细则、指标、菜单项、优惠策略或诊断判断，必须逐条全部收齐，不要只挑 1 条概括句就停止。'
         '不要单独返回编号列表或引文列表。'
         '去掉同一编号夹带的标题、现状及其他问题；保留否定、前提、频次及计量。'
+        '同一段原文回答最多只能归给最直接回应的唯一一个问题，严禁将同一回答同时归给多个问题；'
+        '只有同一编号内两处互不重叠的不同原话分别回答不同问题时，才可各自截取对应连续原话。'
+        'field_support 用于核验字段原文支撑：primary_problem_span_ids 填支撑 question 概括的原文编号（无支撑填 []）；'
+        'background_support 与 relevant_background 逐条对齐，problem_signal_support 与 problem_signals 逐条对齐，'
+        '每条只填原文直接陈述该事实的编号，严禁把顾问建议句当作反推缺陷的支撑（如仅有“建议明确X”不能支撑“X不明确”），无原文支撑填 []。'
         '可选回答原文只在 source_spans 中；仅明确询问目标本身的问题可以使用该问题的 goal_source_spans。'
         'not_answer_span_ids 的原文已被排除，不能选择，也不要因为缺少该编号就判成没有答案。'
         '问如何实现时，在已给的原文中找实际办法或原因，不要复述目标。'
@@ -642,23 +1011,185 @@ def complete_consultation_named_list_continuations(
     )
 
 
+_EQUIV_QUOTE_PUNCT = frozenset('，,。！!？?；;：:、"\'“”‘’（）()【】[]「」『』《》*_`')
+_QUOTE_BRACKET_PAIRS = {
+    "“": "”",
+    "‘": "’",
+    "（": "）",
+    "(": ")",
+    "【": "】",
+    "[": "]",
+    "「": "」",
+    "『": "』",
+    "《": "》",
+    '"': '"',
+    "'": "'",
+}
+_CLOSING_TO_OPENING = {closer: opener for opener, closer in _QUOTE_BRACKET_PAIRS.items()}
+
+
+def locate_verbatim_consultation_quote(quote: str, source: str) -> str | None:
+    """Project a contiguous quote onto the exact verbatim slice of ``source``.
+
+    Models emitting JSON routinely normalize curly quotes to ``"``, full-width
+    brackets/punctuation to ASCII, or trailing ``；``/``，`` to ``。``.  Any
+    ellipsis, word insertion, deletion or reordering still returns ``None``.
+    """
+    source_plain = re.sub(r"\s+", "", source or "")
+    quote_plain = re.sub(r"\s+", "", quote or "")
+    if not quote_plain or "..." in quote_plain or "…" in quote_plain:
+        return None
+    if len(quote_plain) >= 4 and quote_plain in source_plain:
+        return quote_plain
+    s_chars: list[str] = []
+    s_idx: list[int] = []
+    for idx, ch in enumerate(source_plain):
+        if ch not in _EQUIV_QUOTE_PUNCT:
+            s_chars.append(ch)
+            s_idx.append(idx)
+    q_core = "".join(ch for ch in quote_plain if ch not in _EQUIV_QUOTE_PUNCT)
+    if len(q_core) < 4:
+        return None
+    pos = "".join(s_chars).find(q_core)
+    if pos < 0:
+        return None
+    raw_start = s_idx[pos]
+    raw_end = s_idx[pos + len(q_core) - 1] + 1
+    while (
+        raw_start > 0
+        and raw_end < len(source_plain)
+        and _QUOTE_BRACKET_PAIRS.get(source_plain[raw_start - 1]) == source_plain[raw_end]
+    ):
+        raw_start -= 1
+        raw_end += 1
+    open_stack: list[str] = []
+    for ch in source_plain[raw_start:raw_end]:
+        if ch in _QUOTE_BRACKET_PAIRS and _QUOTE_BRACKET_PAIRS[ch] != ch:
+            open_stack.append(_QUOTE_BRACKET_PAIRS[ch])
+        elif open_stack and ch == open_stack[-1]:
+            open_stack.pop()
+        elif ch in _CLOSING_TO_OPENING and ch not in ('"', "'"):
+            open_stack.clear()
+    while open_stack and raw_end < len(source_plain) and source_plain[raw_end] == open_stack[-1]:
+        open_stack.pop()
+        raw_end += 1
+    if raw_end < len(source_plain) and source_plain[raw_end] in "。！？":
+        raw_end += 1
+    exact = source_plain[raw_start:raw_end]
+    return exact if len(exact) >= 4 else None
+
+
+def recover_contiguous_quote_envelope(quote: str, source: str) -> str | None:
+    """Expand an in-order compressed quote to the full contiguous slice of ``source``.
+
+    Used only after a targeted quote-correction pass confirms the span answers
+    the question (non-null) yet still omits parentheticals or modifier words
+    inside the span.  Fabricated text fails the >=80% ordered-character and
+    contiguous-bigram thresholds and returns ``None``.
+    """
+    direct = locate_verbatim_consultation_quote(quote, source)
+    if direct is not None:
+        return direct
+    source_plain = re.sub(r"\s+", "", source or "")
+    quote_plain = re.sub(r"\s+", "", quote or "")
+    s_chars: list[str] = []
+    s_idx: list[int] = []
+    for idx, ch in enumerate(source_plain):
+        if ch not in _EQUIV_QUOTE_PUNCT:
+            s_chars.append(ch)
+            s_idx.append(idx)
+    q_core = "".join(ch for ch in quote_plain if ch not in _EQUIV_QUOTE_PUNCT)
+    s_core = "".join(s_chars)
+    if len(q_core) < 4 or len(s_core) < 4:
+        return None
+    bigrams = {q_core[i:i + 2] for i in range(len(q_core) - 1)}
+    if sum(1 for bg in bigrams if bg in s_core) < min(2, len(bigrams)):
+        return None
+    # Standard DP LCS tracking the tightest [first_s_idx .. last_s_idx] envelope
+    m, n = len(q_core), len(s_core)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m - 1, -1, -1):
+        qi = q_core[i]
+        row_i = dp[i]
+        row_next = dp[i + 1]
+        for j in range(n - 1, -1, -1):
+            if qi == s_core[j]:
+                row_i[j] = 1 + row_next[j + 1]
+            else:
+                row_i[j] = row_next[j] if row_next[j] >= row_i[j + 1] else row_i[j + 1]
+    lcs_len = dp[0][0]
+    if lcs_len < max(4, int(m * 0.80)):
+        return None
+    matched_s: list[int] = []
+    i = j = 0
+    while i < m and j < n:
+        if q_core[i] == s_core[j] and dp[i][j] == 1 + dp[i + 1][j + 1]:
+            matched_s.append(j)
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    if not matched_s:
+        return None
+    raw_start = s_idx[matched_s[0]]
+    raw_end = s_idx[matched_s[-1]] + 1
+    while (
+        raw_start > 0
+        and raw_end < len(source_plain)
+        and _QUOTE_BRACKET_PAIRS.get(source_plain[raw_start - 1]) == source_plain[raw_end]
+    ):
+        raw_start -= 1
+        raw_end += 1
+    open_stack: list[str] = []
+    for ch in source_plain[raw_start:raw_end]:
+        if ch in _QUOTE_BRACKET_PAIRS and _QUOTE_BRACKET_PAIRS[ch] != ch:
+            open_stack.append(_QUOTE_BRACKET_PAIRS[ch])
+        elif open_stack and ch == open_stack[-1]:
+            open_stack.pop()
+    while open_stack and raw_end < len(source_plain) and source_plain[raw_end] == open_stack[-1]:
+        open_stack.pop()
+        raw_end += 1
+    if raw_end < len(source_plain) and source_plain[raw_end] in "。！？":
+        raw_end += 1
+    exact = source_plain[raw_start:raw_end]
+    return exact if len(exact) >= 4 else None
+
+
 def apply_consultation_answer_check(
-    payload: Mapping[str, Any], check: Mapping[str, Any], source_blocks: Mapping[str, str],
-    *, sensitive_tokens: tuple[str, ...] = (), require_exact_quotes: bool = False,
+    payload: Mapping[str, Any],
+    check: Mapping[str, Any],
+    source_blocks: Mapping[str, str],
+    *,
+    sensitive_tokens: tuple[str, ...] = (),
+    require_exact_quotes: bool = False,
+    enforce_field_grounding: bool = False,
+    span_version: int = 2,
 ) -> ConsultationRagResponse:
     """Keep independently checked answers with exact, bounded original quotes."""
     cases = payload.get("cases")
     rows = check.get("answers")
     if not isinstance(cases, list) or not isinstance(rows, list) or len(rows) != len(cases):
         raise ConsultationAnswerCheckError("咨询回答复核缺少问题结果")
-    spans = consultation_source_spans(source_blocks)
+    spans = consultation_source_spans(source_blocks, version=span_version)
     by_case: dict[int, list[str]] = {}
-    span_owner: dict[str, int] = {}
-    quotes_by_ref: dict[tuple[int, str], str] = {}
+    claimed_spans: set[str] = set()
+    span_slices: dict[str, list[tuple[int, int, int]]] = {}
+    entries_by_case: dict[int, list[tuple[str, str]]] = {}
+    field_support_by_case: dict[int, Mapping[str, Any] | None] = {}
+    has_any_field_support = False
     for row in rows:
+        raw_field_support: Mapping[str, Any] | None = None
+        if isinstance(row, dict) and "field_support" in row:
+            has_any_field_support = True
+            if isinstance(row["field_support"], Mapping):
+                raw_field_support = row["field_support"]
         if isinstance(row, dict) and "evidence" in row:
             evidence = row["evidence"]
-            if set(row) != {"number", "status", "evidence"} or not isinstance(evidence, list) or any(
+            allowed_keys = {"number", "status", "evidence"}
+            extra_keys = set(row) - allowed_keys - {"field_support"}
+            if not allowed_keys <= set(row) or extra_keys or not isinstance(evidence, list) or any(
                 not isinstance(item, dict) or set(item) != {"span_id", "quote"} for item in evidence
             ):
                 raise ConsultationAnswerCheckError("咨询回答复核结构无效")
@@ -668,43 +1199,58 @@ def apply_consultation_answer_check(
                 "span_ids": [item["span_id"] for item in evidence],
                 "quotes": [item["quote"] for item in evidence],
             }
-        keys = set(row) if isinstance(row, dict) else set()
+        keys = (set(row) - {"field_support"}) if isinstance(row, dict) else set()
         required = {"number", "status", "span_ids"}
         if keys != required | {"quotes"} and (require_exact_quotes or keys != required):
             raise ConsultationAnswerCheckError("咨询回答复核结构无效")
         i, status, ids = row["number"], row["status"], row["span_ids"]
         if (type(i) is not int or not 1 <= i <= len(cases) or i in by_case
-                or not isinstance(ids, list) or len(ids) > 10
+                or not isinstance(ids, list) or len(ids) > 24
                 or any(not isinstance(key, str) or key not in spans for key in ids)):
             raise ConsultationAnswerCheckError("咨询回答复核引用或问题编号无效")
+        field_support_by_case[i] = raw_field_support
         quotes = row.get("quotes")
         if "quotes" in row and (
             not isinstance(quotes, list) or len(quotes) != len(ids)
             or any(not isinstance(quote, str) for quote in quotes)
         ):
             raise ConsultationAnswerCheckError("咨询回答引文须逐一对应原文编号")
+        entries_by_case[i] = []
         if status == "answered" and ids:
             for j, key in enumerate(ids):
                 source = spans[key][1]
-                quote = re.sub(r"\s+", "", quotes[j]) if quotes is not None else source
                 source_plain = re.sub(r"\s+", "", source)
-                if len(quote) < 4 or quote not in source_plain:
+                exact_quote = (
+                    locate_verbatim_consultation_quote(quotes[j], source)
+                    if quotes is not None
+                    else source_plain
+                )
+                if exact_quote is None or len(exact_quote) < 4 or exact_quote not in source_plain:
                     raise ConsultationAnswerCheckError("咨询回答必须是编号中的连续引文")
-                prefix = source_plain[:source_plain.index(quote)]
+                quote = exact_quote
+                pos = source_plain.index(quote)
+                end = pos + len(quote)
+                prefix = source_plain[:pos]
                 if _OMITTED_NEGATION.search(prefix) or re.search(r"不(?:建议|应该|可以)$", prefix):
                     raise ConsultationAnswerCheckError("咨询回答截取遗漏否定")
                 question = str(cases[i - 1].get("primary_problem") or "")
                 if _only_repeats_goal(question, quote):
                     raise ConsultationAnswerCheckError("咨询回答仅复述目标")
-                quotes_by_ref[i, key] = quote
-                if key in span_owner and span_owner[key] != i:
-                    raise ConsultationAnswerCheckError("同一回答被归给多个案例，归属不明确")
-                span_owner[key] = i
+                for owner_i, s0, e0 in span_slices.get(key, ()):
+                    if owner_i != i and not (end <= s0 or e0 <= pos):
+                        raise ConsultationAnswerCheckError("同一回答被归给多个案例，归属不明确")
+                span_slices.setdefault(key, []).append((i, pos, end))
+                claimed_spans.add(key)
+                if (key, quote) not in entries_by_case[i]:
+                    entries_by_case[i].append((key, quote))
         elif status != "unanswered" or ids:
             raise ConsultationAnswerCheckError("咨询回答复核无法确定实际回答或归属")
         by_case[i] = list(dict.fromkeys(ids))
 
-    materialized = _materialize_evidence_refs(_without_answer_evidence(payload), source_blocks)
+    materialized = _materialize_evidence_refs(
+        _without_answer_evidence(payload), source_blocks, span_version=span_version
+    )
+    used_primary_problems: list[str] = []
     for i, (candidate, fixed) in enumerate(zip(cases, materialized["cases"]), 1):
         old_ids = []
         for ref in candidate.get("evidence_refs") or []:
@@ -720,7 +1266,7 @@ def apply_consultation_answer_check(
 
         if any(
             not isinstance(key, str) or (
-                key not in span_owner
+                key not in claimed_spans
                 and not (key in spans and known_goal_only(spans[key][1]))
             )
             for key in old_ids
@@ -730,23 +1276,33 @@ def apply_consultation_answer_check(
             if (isinstance(item, dict) and item.get("kind") == "advice"
                     and not known_goal_only(str(item.get("quote") or "")) and not any(
                         _advice_quote_matches(str(item.get("quote") or ""), spans[key][1])
-                        for key in span_owner
+                        for key in claimed_spans
                     )):
                 raise ConsultationAnswerCheckError("首遍引用的回答未经独立复核确认")
         for orphan in candidate.get("reference_advice") or []:
             # Historical payload sometimes carries a free-text recommendation
             # without an evidence ID. Do not turn a possible loss into success.
             if not isinstance(orphan, str) or (not known_goal_only(orphan) and not any(
-                _advice_quote_matches(orphan, spans[key][1]) for key in span_owner
+                _advice_quote_matches(orphan, spans[key][1]) for key in claimed_spans
             )):
                 raise ConsultationAnswerCheckError("首遍建议未定位到对应原文")
-        for key in by_case[i]:
+        for key, quote in entries_by_case[i]:
             block, _ = spans[key]
-            quote = quotes_by_ref[i, key]
             fixed["evidence"].append({"kind": "advice", "quote": quote, "source_block_ids": [block]})
+        if enforce_field_grounding or has_any_field_support:
+            _ground_fields(
+                fixed,
+                field_support=field_support_by_case.get(i),
+                spans=spans,
+                advice_span_ids=claimed_spans,
+                used_primary_problems=used_primary_problems,
+            )
     try:
         verified = validate_consultation_rag_response(
-            materialized, source_blocks=source_blocks, sensitive_tokens=sensitive_tokens,
+            materialized,
+            source_blocks=source_blocks,
+            sensitive_tokens=sensitive_tokens,
+            span_version=span_version,
         )
         return complete_consultation_named_list_continuations(
             verified, source_blocks, sensitive_tokens=sensitive_tokens,
@@ -789,17 +1345,28 @@ def render_case_markdown(case_id: str, case: ConsultationRagCase) -> str:
         "",
         "## 核心问题",
         case.primary_problem.strip(),
-        "",
-        "## 与该问题直接相关的背景",
     ]
-    lines.extend(f"- {item.strip()}" for item in case.relevant_background if item.strip() and not _PUBLIC_SOURCE_LOCATOR.search(item))
+    public_background = [
+        item.strip()
+        for item in case.relevant_background
+        if item.strip() and not _PUBLIC_SOURCE_LOCATOR.search(item)
+    ]
+    if public_background:
+        lines.extend(["", "## 与该问题直接相关的背景"])
+        lines.extend(f"- {item}" for item in public_background)
     public_signals = [item.strip() for item in case.problem_signals if item.strip() and not _PUBLIC_SOURCE_LOCATOR.search(item)]
     if public_signals:
         lines.extend(["", "## 问题表现"])
         lines.extend(f"- {item}" for item in public_signals)
-    if case.reference_advice:
+    public_advice: list[str] = []
+    for raw_advice in case.reference_advice:
+        for piece in re.split(r"\r?\n+", raw_advice):
+            cleaned_piece = _LIST_ITEM_PREFIX.sub("", piece.strip()).strip()
+            if cleaned_piece and not _PUBLIC_SOURCE_LOCATOR.search(cleaned_piece) and cleaned_piece not in public_advice:
+                public_advice.append(cleaned_piece)
+    if public_advice:
         lines.extend(["", "## 回答"])
-        lines.extend(f"- {item.strip()}" for item in case.reference_advice if item.strip())
+        lines.extend(f"- {item}" for item in public_advice)
     lines.extend(["", "## 常见相似案例问法"])
     lines.extend(f"- {query.strip()}" for query in case.retrieval_queries if query.strip())
     return "\n".join(lines).strip() + "\n"
@@ -841,5 +1408,6 @@ __all__ = [
     "render_case_markdown",
     "render_publication_markdown",
     "topic_for_problem_category",
+    "uncovered_answer_spans",
     "validate_consultation_rag_response",
 ]

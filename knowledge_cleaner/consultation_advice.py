@@ -60,10 +60,15 @@ def advice_messages(blocks: Mapping[str, str], *, repair: bool = False) -> list[
 
 # A numbered span can end in the middle of a list in flattened OCR output.
 # Inherit scope only from a contiguous, explicit advice lead-in and a list label.
-_LIST_HANDOFF = re.compile(r"(?:目标|指标|示例|方案|做法|策略|机制|举例|例如|比如|如)[：:]$")
-_ADVICE_LEAD = re.compile(r"建议(?:制定|明确|设定|设置|采取|执行|提供|使用|安排|增加|调整|实施|采用|把|将)")
-_EXAMPLE_HANDOFF = re.compile(r"(?:如|例如|比如|举例)[：:]$")
-_HISTORY_LEAD = re.compile(r"^(?:目前|此前|过去|上周|上月|去年|截至|据统计|已经|实际|原先)")
+_LIST_HANDOFF = re.compile(
+    r"(?:目标|指标|示例|方案|做法|策略|机制|举例|例如|比如|如|包括|建议|建议为|可参考|细节|权益|产品)[：:]$"
+)
+_ADVICE_LEAD = re.compile(
+    r"(?:建议(?:制定|明确|设定|设置|采取|执行|提供|使用|安排|增加|调整|实施|采用|把|将|全面|构建|优先|重点|为)?|"
+    r"完善|补充|菜单栏建议|更新频次可参考|后端建议|牢记最重要的)"
+)
+_EXAMPLE_HANDOFF = re.compile(r"(?:如|例如|比如|举例|包括|建议|建议为|可参考|细节|权益|产品)[：:]$")
+_HISTORY_LEAD = re.compile(r"^(?:目前|此前|过去|上周|上月|去年|截至|据统计|已经|实际|原先|现有产品)")
 
 
 def _scoped_list_quote(
@@ -74,6 +79,8 @@ def _scoped_list_quote(
     # Avoid inheriting advice scope onto a new statement or factual report.
     if part == 1 or _HISTORY_LEAD.search(source) or _NO_ACTION.search(source):
         return None
+    # 1. Preserve intact lead-in chain for inline example / bare numeric target
+    #    fragments (e.g. "建议...如：" + "今日下单..." or "年底达到200人").
     chain = [source]
     for earlier in range(part - 1, max(0, part - 4), -1):
         entry = spans.get(f"{block}:{earlier}")
@@ -82,10 +89,22 @@ def _scoped_list_quote(
         prefix = entry[1]
         chain.insert(0, prefix)
         if _ADVICE_LEAD.search(prefix) and not _NO_ACTION.search(prefix):
-            if _EXAMPLE_HANDOFF.search(prefix) or re.match(
+            if re.search(r"(?:如|例如|比如|举例)[：:]$", prefix) or re.match(
                 r"^(?:从\d|到\d|年底达到\d|净增\d|提升至?\d|达到\d)", source,
             ):
                 return "".join(chain)
+    # 2. Under v2 span numbering, list items under an explicit advice lead-in
+    #    are already independent spans (b0001:2, b0001:3, ...). Inherit scope
+    #    from the nearest advice lead-in without concatenating sibling items.
+    for earlier in range(part - 1, max(0, part - 8), -1):
+        entry = spans.get(f"{block}:{earlier}")
+        if not entry:
+            break
+        prefix = entry[1]
+        if _HISTORY_LEAD.search(prefix) or _NO_ACTION.search(prefix):
+            return None
+        if _LIST_HANDOFF.search(prefix) and _ADVICE_LEAD.search(prefix):
+            return source
     return None
 
 

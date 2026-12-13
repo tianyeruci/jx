@@ -23,7 +23,11 @@ from knowledge_cleaner.consultation_rag import (
     apply_consultation_answer_check,
     consultation_answer_check_prompt,
     consultation_answers_are_explicitly_bound,
+    consultation_source_spans,
+    locate_verbatim_consultation_quote,
+    recover_contiguous_quote_envelope,
     topic_for_problem_category,
+    uncovered_answer_spans,
     validate_consultation_answer_check_input,
     validate_consultation_rag_response,
 )
@@ -497,11 +501,41 @@ def _realtime_operation_success(operation, response) -> None:
     _operation_callback(operation, apply)
 
 
-def _operation_response_lost(operation, _exc: Exception) -> None:
+def _lost_error_code(exc: BaseException) -> str:
+    """Keep the provider HTTP status when one exists; text is never stored."""
+    import httpx
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, httpx.HTTPStatusError):
+            return f"PROVIDER_HTTP_{int(current.response.status_code)}"
+        current = current.__cause__ or current.__context__
+    return "TRANSPORT_UNKNOWN"
+
+
+def _assert_json_mode_messages(messages: list[dict[str, str]]) -> None:
+    """Fail locally before admission if a json_object prompt omits 'json'."""
+    if not any("json" in str(m.get("content") or "").lower() for m in messages):
+        raise ValueError("json_object 模式要求提示词包含 json 关键词")
+
+
+def _operation_response_lost(operation, exc: Exception) -> None:
+    code = _lost_error_code(exc)
+    logger.warning(
+        "model operation response lost",
+        extra={
+            "operation_id": operation.id,
+            "error_code": code,
+            "exception_class": type(exc).__name__,
+            "cause_class": type(exc.__cause__).__name__ if exc.__cause__ else "",
+        },
+    )
     _operation_callback(
         operation,
         lambda callback_session, current: mark_response_lost(
-            callback_session, current, error_code="TRANSPORT_UNKNOWN"
+            callback_session, current, error_code=code
         ),
     )
 
@@ -568,6 +602,7 @@ def _realtime_chat(
         time.sleep(min(60, wait_seconds))
     messages = (messages_override if messages_override is not None
                 else build_prompt_messages(request, repair_hint=repair_hint))
+    _assert_json_mode_messages(messages)
     if session is None or model_task is None:
         return client.chat_json(messages, model=model)
     if model_task.lease_token:
@@ -619,6 +654,200 @@ def _realtime_chat(
     return response
 
 
+def _clone_evidence_rows(rows: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(rows, list):
+        return None
+    cloned: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("number")) is not int:
+            return None
+        if isinstance(row.get("evidence"), list):
+            if any(
+                not isinstance(item, dict)
+                or not isinstance(item.get("span_id"), str)
+                or not isinstance(item.get("quote"), str)
+                for item in row["evidence"]
+            ):
+                return None
+            entry = {
+                "number": row["number"],
+                "status": row.get("status"),
+                "evidence": [
+                    {"span_id": item["span_id"], "quote": item["quote"]}
+                    for item in row["evidence"]
+                ],
+            }
+            if "field_support" in row:
+                entry["field_support"] = row["field_support"]
+            cloned.append(entry)
+        elif isinstance(row.get("span_ids"), list) and isinstance(row.get("quotes"), list):
+            sids, quotes = row["span_ids"], row["quotes"]
+            if len(sids) != len(quotes) or any(
+                not isinstance(s, str) or not isinstance(q, str) for s, q in zip(sids, quotes)
+            ):
+                return None
+            entry = {
+                "number": row["number"],
+                "status": row.get("status"),
+                "evidence": [{"span_id": s, "quote": q} for s, q in zip(sids, quotes)],
+            }
+            if "field_support" in row:
+                entry["field_support"] = row["field_support"]
+            cloned.append(entry)
+        else:
+            return None
+    return cloned
+
+
+def _trim_payload_advice_spans(
+    payload: dict[str, Any], dropped_spans: set[str]
+) -> dict[str, Any]:
+    if not dropped_spans or not isinstance(payload.get("cases"), list):
+        return payload
+    trimmed_cases = []
+    for case in payload["cases"]:
+        if isinstance(case, dict) and isinstance(case.get("evidence_refs"), list):
+            trimmed_cases.append({
+                **case,
+                "evidence_refs": [
+                    ref for ref in case["evidence_refs"]
+                    if not (
+                        isinstance(ref, dict)
+                        and ref.get("kind") == "advice"
+                        and ref.get("span_id") in dropped_spans
+                    )
+                ],
+            })
+        else:
+            trimmed_cases.append(case)
+    return {**payload, "cases": trimmed_cases}
+
+
+def _backfill_uncovered_consultation_answers(
+    verified: ConsultationRagResponse,
+    request: PromptRequest,
+    *,
+    client: BailianClient,
+    task: ModelCleaningTask,
+    session,
+    ordinal: int,
+    generation: int,
+    item_usage: dict[str, int],
+    coverage_warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Stage 4: single bounded pass (generation 80000+g) to assign missed answer spans.
+
+    Fail-safe (Q9): if the backfill call fails or spans remain uncovered, record
+    span IDs in ``coverage_warnings`` and publish without blocking.
+    """
+    uncovered = uncovered_answer_spans(request.blocks, verified)
+    if not uncovered:
+        return verified.model_dump(mode="json")
+    all_spans = {
+        key: text for key, (_, text) in consultation_source_spans(request.blocks).items()
+    }
+    candidates = {sid: all_spans[sid] for sid in uncovered[:24] if sid in all_spans}
+    overflow = list(uncovered[24:])
+    questions = [
+        {"number": i, "question": case.primary_problem}
+        for i, case in enumerate(verified.cases, start=1)
+    ]
+    backfill_messages = [
+        {"role": "system", "content": (
+            '你是咨询会议遗漏回答核查员。核对 uncovered 中每条原文是否确实直接回答了 questions 中的某个核心问题。'
+            '判断、诊断、解释、做法、策略或下一步行动均算回答；纯鼓劲/鼓励语、背景现状、已有产品盘点或纯标题不算回答。'
+            '若确实回应某题，返回唯一最直接的 number 和该原文内的连续原文 quote；否则填 null。'
+            '严禁编造或重复归给多题。只输出 JSON 对象：'
+            '{"decisions":{"原文编号":{"number":1,"quote":"连续原文"}或null}}。每个传入编号恰好一次。'
+        )},
+        {
+            "role": "user",
+            "content": json.dumps(
+                {"questions": questions, "uncovered": candidates},
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+        },
+    ]
+    try:
+        adjudicated, bf_usage = _realtime_chat(
+            client, request, model=task.model, session=session, model_task=task,
+            generation=80000 + generation, ordinal=ordinal,
+            messages_override=backfill_messages,
+        )
+        for key, count in bf_usage.items():
+            item_usage[key] = int(item_usage.get(key) or 0) + count
+        decisions = adjudicated.get("decisions")
+        if not isinstance(decisions, dict):
+            raise ValueError("coverage backfill decisions invalid")
+        payload_dict = verified.model_dump(mode="json")
+        adjudicated_null: set[str] = set()
+        unresolved: list[str] = list(overflow)
+        for sid, raw_text in candidates.items():
+            if sid not in decisions:
+                unresolved.append(sid)
+                continue
+            decision = decisions[sid]
+            if decision is None:
+                adjudicated_null.add(sid)
+                continue
+            if not isinstance(decision, dict):
+                unresolved.append(sid)
+                continue
+            target_num = decision.get("number")
+            raw_quote = decision.get("quote")
+            exact = (
+                locate_verbatim_consultation_quote(raw_quote, raw_text)
+                if isinstance(raw_quote, str)
+                else None
+            )
+            if (
+                type(target_num) is not int
+                or not 1 <= target_num <= len(payload_dict["cases"])
+                or exact is None
+            ):
+                unresolved.append(sid)
+                continue
+            block_id = sid.split(":", 1)[0]
+            target_case = payload_dict["cases"][target_num - 1]
+            existing_advice = [
+                ev for ev in target_case.get("evidence") or []
+                if isinstance(ev, dict) and ev.get("kind") == "advice"
+            ]
+            if len(existing_advice) >= 24:
+                unresolved.append(sid)
+                continue
+            candidate_payload = json.loads(json.dumps(payload_dict))
+            candidate_payload["cases"][target_num - 1]["evidence"].append({
+                "kind": "advice",
+                "quote": exact,
+                "source_block_ids": [block_id],
+            })
+            try:
+                revalidated = validate_consultation_rag_response(
+                    candidate_payload, source_blocks=request.blocks,
+                )
+                payload_dict = revalidated.model_dump(mode="json")
+            except ValueError:
+                unresolved.append(sid)
+        still_uncovered = [
+            sid for sid in uncovered_answer_spans(request.blocks, payload_dict)
+            if sid not in adjudicated_null
+        ]
+        for sid in unresolved:
+            if sid not in still_uncovered and sid not in adjudicated_null:
+                still_uncovered.append(sid)
+        if still_uncovered and coverage_warnings is not None:
+            coverage_warnings.extend(still_uncovered)
+        return payload_dict
+    except (LeaseLost, ModelPriceWindowError):
+        raise
+    except Exception:
+        if coverage_warnings is not None:
+            coverage_warnings.extend(uncovered)
+        return verified.model_dump(mode="json")
+
+
 def _check_live_consultation_answers(
     request: PromptRequest,
     payload: dict[str, Any],
@@ -629,12 +858,20 @@ def _check_live_consultation_answers(
     ordinal: int,
     generation: int,
     item_usage: dict[str, int],
+    coverage_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     if (request.strategy_code != "personal_business_consultation"
             or str(payload.get("schema_version") or "") != "consultation-rag-v1"):
         return payload
     if consultation_answers_are_explicitly_bound(payload, request.blocks):
-        return payload
+        verified_fast = validate_consultation_rag_response(
+            payload, source_blocks=request.blocks,
+        )
+        return _backfill_uncovered_consultation_answers(
+            verified_fast, request, client=client, task=task, session=session,
+            ordinal=ordinal, generation=generation, item_usage=item_usage,
+            coverage_warnings=coverage_warnings,
+        )
     validate_consultation_answer_check_input(payload, request.blocks)
     system, data = consultation_answer_check_prompt(payload, request.blocks)
     messages = [
@@ -693,69 +930,327 @@ def _check_live_consultation_answers(
             ):
                 raise ConsultationAnswerCheckError("咨询回答复核缺少问题结果")
             checked = {"answers": rows + fixed_rows}
+        all_spans = {
+            key: text for key, (_, text) in consultation_source_spans(request.blocks).items()
+        }
+        source_spans = {**all_spans, **data["source_spans"]}
+        question_by_number = {q["number"]: q["question"] for q in questions}
+        working_payload = payload
+        working_check = checked
+
+        # Stage 1: targeted verbatim quote repair (generation 30000 + g)
         try:
-            return apply_consultation_answer_check(
-                payload, checked, request.blocks, require_exact_quotes=True,
-            ).model_dump(mode="json")
-        except ConsultationAnswerCheckError as original_error:
-            if "连续引文" not in str(original_error):
-                raise
-            source_spans = data["source_spans"]
-            question_by_number = {q["number"]: q["question"] for q in questions}
-            corrections = {}
-            patches = {}
-            fixed_rows = []
-            for row in checked["answers"]:
-                evidence = row.get("evidence")
-                if not isinstance(evidence, list):
-                    # Legacy shape remains supported by the ordinary path.
-                    raise original_error
-                row_copy = {**row, "evidence": [dict(e) for e in evidence]}
-                fixed_rows.append(row_copy)
-                for i, pair in enumerate(row_copy["evidence"]):
-                    sid = pair.get("span_id")
-                    quote = pair.get("quote")
-                    source = source_spans.get(sid)
-                    if not isinstance(source, str) or not isinstance(quote, str):
-                        raise original_error
-                    compact = "".join(quote.split())
-                    if len(compact) >= 4 and compact in "".join(source.split()):
-                        continue
-                    key = f"{row['number']}:{i}"
-                    patches[key] = pair
-                    corrections[key] = {
-                        "source": source,
-                        "span_id": sid,
-                        "question": question_by_number[row["number"]],
-                    }
-            if not corrections or len(corrections) > 8:
-                raise original_error
-            correction_messages = [
-                {"role": "system", "content": (
-                    '只修复当前列出的原文引用。每个编号只能从自己的 source 逐字复制一段连续、完整的答复。'
-                    '保留条件、否定和频次。不改问题编号，不换原文来源，不改写，不拼接。'
-                    '如果 source 没直接回答该问题，填 null。只输出：{"quotes":{"编号":"连续原文"}}。'
-                    '只回答传入编号，每个恰好一次。'
-                )},
-                {"role": "user", "content": json.dumps({"corrections": corrections}, ensure_ascii=False, sort_keys=True)},
-            ]
-            repaired, repair_usage = _realtime_chat(
-                client, request, model=task.model, session=session, model_task=task,
-                generation=30000 + generation, ordinal=ordinal, messages_override=correction_messages,
+            verified = apply_consultation_answer_check(
+                working_payload, working_check, request.blocks,
+                require_exact_quotes=True, enforce_field_grounding=True,
             )
-            for key, count in repair_usage.items():
-                item_usage[key] = int(item_usage.get(key) or 0) + count
-            supplied = repaired.get("quotes")
-            if not isinstance(supplied, dict) or set(supplied) != set(corrections):
-                raise original_error
-            for key, quote in supplied.items():
-                raw = corrections[key]["source"]
-                if not isinstance(quote, str) or len("".join(quote.split())) < 4 or "".join(quote.split()) not in "".join(raw.split()):
+            return _backfill_uncovered_consultation_answers(
+                verified, request, client=client, task=task, session=session,
+                ordinal=ordinal, generation=generation, item_usage=item_usage,
+                coverage_warnings=coverage_warnings,
+            )
+        except ConsultationAnswerCheckError as original_error:
+            if "连续引文" in str(original_error):
+                fixed_rows = _clone_evidence_rows(working_check.get("answers"))
+                if fixed_rows is None:
                     raise original_error
-                patches[key]["quote"] = quote
-            return apply_consultation_answer_check(
-                payload, {"answers": fixed_rows}, request.blocks, require_exact_quotes=True,
-            ).model_dump(mode="json")
+                corrections: dict[str, dict[str, str]] = {}
+                patches: dict[str, dict[str, Any]] = {}
+                excluded_by_q = {
+                    q["number"]: set(q.get("not_answer_span_ids") or ()) for q in questions
+                }
+                for row_copy in fixed_rows:
+                    q_num = row_copy["number"]
+                    for i, pair in enumerate(row_copy["evidence"]):
+                        sid, quote = pair["span_id"], pair["quote"]
+                        source = source_spans.get(sid)
+                        if not isinstance(source, str):
+                            raise original_error
+                        exact = locate_verbatim_consultation_quote(quote, source)
+                        if exact is not None:
+                            pair["quote"] = exact
+                            continue
+                        unique_hits = [
+                            (cand_sid, hit)
+                            for cand_sid, cand_src in source_spans.items()
+                            if cand_sid not in excluded_by_q.get(q_num, set())
+                            for hit in (locate_verbatim_consultation_quote(quote, cand_src),)
+                            if hit is not None
+                        ]
+                        if len(unique_hits) == 1:
+                            pair["span_id"], pair["quote"] = unique_hits[0]
+                            continue
+                        key = f"{q_num}:{i}"
+                        patches[key] = pair
+                        corrections[key] = {
+                            "source": source,
+                            "span_id": sid,
+                            "question": question_by_number[q_num],
+                        }
+                if corrections:
+                    if len(corrections) > 8:
+                        raise original_error
+                    correction_messages = [
+                        {"role": "system", "content": (
+                            '只修复当前列出的原文引用。每个编号只能从自己的 source 原封不动复制连续的一整段原话'
+                            '（连同中间的括号、举例、标点一并完整保留，严禁跳过括号或删减中间字词；'
+                            '拿不准起止就直接原样复制整句 source）。保留条件、否定和频次。'
+                            '不改问题编号，不换原文来源，不改写，不拼接。'
+                            '如果 source 没直接回答该问题，填 null。'
+                            '只输出 JSON 对象：{"quotes":{"编号":"连续原文"}}。'
+                            '只回答传入编号，每个恰好一次。'
+                        )},
+                        {
+                            "role": "user",
+                            "content": json.dumps(
+                                {"corrections": corrections}, ensure_ascii=False, sort_keys=True
+                            ),
+                        },
+                    ]
+                    repaired, repair_usage = _realtime_chat(
+                        client, request, model=task.model, session=session, model_task=task,
+                        generation=30000 + generation, ordinal=ordinal,
+                        messages_override=correction_messages,
+                    )
+                    for key, count in repair_usage.items():
+                        item_usage[key] = int(item_usage.get(key) or 0) + count
+                    supplied = repaired.get("quotes")
+                    if not isinstance(supplied, dict) or set(supplied) != set(corrections):
+                        raise original_error
+                    null_span_ids: set[str] = set()
+                    for key, quote in supplied.items():
+                        if quote is None:
+                            patches[key]["_drop"] = True
+                            null_span_ids.add(corrections[key]["span_id"])
+                            continue
+                        raw = corrections[key]["source"]
+                        exact = (
+                            recover_contiguous_quote_envelope(quote, raw)
+                            if isinstance(quote, str)
+                            else None
+                        )
+                        if exact is None and isinstance(quote, str):
+                            q_num = int(key.split(":", 1)[0])
+                            reloc = [
+                                (cand_sid, hit)
+                                for cand_sid, cand_src in source_spans.items()
+                                if cand_sid not in excluded_by_q.get(q_num, set())
+                                for hit in (locate_verbatim_consultation_quote(quote, cand_src),)
+                                if hit is not None
+                            ]
+                            if len(reloc) == 1:
+                                patches[key]["span_id"], exact = reloc[0]
+                        if exact is None:
+                            raise original_error
+                        patches[key]["quote"] = exact
+                    if null_span_ids:
+                        kept_span_ids: set[str] = set()
+                        for row_copy in fixed_rows:
+                            row_copy["evidence"] = [
+                                item for item in row_copy["evidence"] if not item.get("_drop")
+                            ]
+                            if not row_copy["evidence"] and row_copy.get("status") == "answered":
+                                row_copy["status"] = "unanswered"
+                            for item in row_copy["evidence"]:
+                                kept_span_ids.add(item["span_id"])
+                        working_payload = _trim_payload_advice_spans(
+                            working_payload, null_span_ids - kept_span_ids
+                        )
+                working_check = {"answers": fixed_rows}
+
+        # Stage 2: single-owner disambiguation on overlapping span claims (generation 50000 + g)
+        try:
+            verified = apply_consultation_answer_check(
+                working_payload, working_check, request.blocks,
+                require_exact_quotes=True, enforce_field_grounding=True,
+            )
+            return _backfill_uncovered_consultation_answers(
+                verified, request, client=client, task=task, session=session,
+                ordinal=ordinal, generation=generation, item_usage=item_usage,
+                coverage_warnings=coverage_warnings,
+            )
+        except ConsultationAnswerCheckError as scope_error:
+            if "归给多个" in str(scope_error):
+                fixed_rows = _clone_evidence_rows(working_check.get("answers"))
+                if fixed_rows is None:
+                    raise scope_error
+                by_span: dict[str, list[tuple[int, int, int, str]]] = {}
+                for row_copy in fixed_rows:
+                    if row_copy.get("status") != "answered":
+                        continue
+                    for pair in row_copy["evidence"]:
+                        sid = pair["span_id"]
+                        raw = re.sub(r"\s+", "", all_spans.get(sid, ""))
+                        exact = locate_verbatim_consultation_quote(pair["quote"], raw)
+                        if exact is None or exact not in raw:
+                            raise scope_error
+                        pos = raw.index(exact)
+                        by_span.setdefault(sid, []).append(
+                            (row_copy["number"], pos, pos + len(exact), exact)
+                        )
+                conflicts: dict[str, dict[str, Any]] = {}
+                for sid, claims in by_span.items():
+                    overlapped_nums = {
+                        num
+                        for idx, a in enumerate(claims)
+                        for b in claims[idx + 1:]
+                        if a[0] != b[0] and not (a[2] <= b[1] or b[2] <= a[1])
+                        for num in (a[0], b[0])
+                    }
+                    if overlapped_nums:
+                        seen_n: set[int] = set()
+                        cands = []
+                        for num, _s, _e, qt in claims:
+                            if num in overlapped_nums and num not in seen_n:
+                                seen_n.add(num)
+                                cands.append({
+                                    "number": num,
+                                    "question": question_by_number[num],
+                                    "quote": qt,
+                                })
+                        conflicts[sid] = {"source": all_spans[sid], "candidates": cands}
+                if not conflicts or len(conflicts) > 8:
+                    raise scope_error
+                owner_messages = [
+                    {"role": "system", "content": (
+                        '你是咨询会议归属裁决员。同一段原文回答最多只能归给最直接回应的唯一一个问题。'
+                        '对每个冲突编号，从 candidates 中选出该 source 最直接回答的唯一一个 number；'
+                        '如果确实无法判断唯一归属，填 null。'
+                        '只输出 JSON 对象：{"owners":{"原文编号":问题编号或null}}。'
+                        '只回答传入编号，每个恰好一次。'
+                    )},
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {"conflicts": conflicts}, ensure_ascii=False, sort_keys=True
+                        ),
+                    },
+                ]
+                resolved, owner_usage = _realtime_chat(
+                    client, request, model=task.model, session=session, model_task=task,
+                    generation=50000 + generation, ordinal=ordinal,
+                    messages_override=owner_messages,
+                )
+                for key, count in owner_usage.items():
+                    item_usage[key] = int(item_usage.get(key) or 0) + count
+                owners = resolved.get("owners")
+                if not isinstance(owners, dict) or set(owners) != set(conflicts):
+                    raise scope_error
+                losers_by_span: dict[str, set[int]] = {}
+                for sid, chosen in owners.items():
+                    valid_nums = {c["number"] for c in conflicts[sid]["candidates"]}
+                    if type(chosen) is not int or chosen not in valid_nums:
+                        raise scope_error
+                    losers_by_span[sid] = valid_nums - {chosen}
+                for row_copy in fixed_rows:
+                    num = row_copy["number"]
+                    row_copy["evidence"] = [
+                        pair for pair in row_copy["evidence"]
+                        if num not in losers_by_span.get(pair["span_id"], set())
+                    ]
+                    if not row_copy["evidence"] and row_copy.get("status") == "answered":
+                        row_copy["status"] = "unanswered"
+                working_check = {"answers": fixed_rows}
+
+        # Stage 3: targeted verification of unaccounted first-pass advice refs (generation 60000 + g)
+        try:
+            verified = apply_consultation_answer_check(
+                working_payload, working_check, request.blocks,
+                require_exact_quotes=True, enforce_field_grounding=True,
+            )
+            return _backfill_uncovered_consultation_answers(
+                verified, request, client=client, task=task, session=session,
+                ordinal=ordinal, generation=generation, item_usage=item_usage,
+                coverage_warnings=coverage_warnings,
+            )
+        except ConsultationAnswerCheckError as unconfirmed_error:
+            if "未经独立复核" not in str(unconfirmed_error):
+                raise
+            fixed_rows = _clone_evidence_rows(working_check.get("answers"))
+            cases_list = working_payload.get("cases")
+            if fixed_rows is None or not isinstance(cases_list, list):
+                raise unconfirmed_error
+            claimed = {
+                pair["span_id"]
+                for row_copy in fixed_rows
+                if row_copy.get("status") == "answered"
+                for pair in row_copy["evidence"]
+            }
+            unaccounted: dict[str, str] = {}
+            for case in cases_list:
+                if not isinstance(case, dict):
+                    continue
+                for ref in case.get("evidence_refs") or []:
+                    if isinstance(ref, dict) and ref.get("kind") == "advice":
+                        sid = ref.get("span_id")
+                        if isinstance(sid, str) and sid in all_spans and sid not in claimed:
+                            unaccounted[sid] = all_spans[sid]
+            if not unaccounted or len(unaccounted) > 8:
+                raise unconfirmed_error
+            verify_messages = [
+                {"role": "system", "content": (
+                    '你是咨询会议原文复核员。核对以下 unaccounted 中的每条原文是否确实直接回答了 questions 中的某个问题。'
+                    '解释、判断、原因、做法或下一步行动都算回答；背景、现状、目标、提问或已发生事实不算回答。'
+                    '若直接回答了某题，返回唯一最直接的 number 和该原文内的连续原文 quote；'
+                    '若未直接回答任何一题，填 null。'
+                    '只输出 JSON 对象：{"decisions":{"原文编号":{"number":1,"quote":"连续原文"}或null}}。'
+                    '每个传入编号恰好一次。'
+                )},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "questions": [
+                                {"number": n, "question": q}
+                                for n, q in sorted(question_by_number.items())
+                            ],
+                            "unaccounted": unaccounted,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                },
+            ]
+            adjudicated, adj_usage = _realtime_chat(
+                client, request, model=task.model, session=session, model_task=task,
+                generation=60000 + generation, ordinal=ordinal,
+                messages_override=verify_messages,
+            )
+            for key, count in adj_usage.items():
+                item_usage[key] = int(item_usage.get(key) or 0) + count
+            decisions = adjudicated.get("decisions")
+            if not isinstance(decisions, dict) or set(decisions) != set(unaccounted):
+                raise unconfirmed_error
+            row_by_num = {row_copy["number"]: row_copy for row_copy in fixed_rows}
+            rejected_spans: set[str] = set()
+            for sid, decision in decisions.items():
+                if decision is None:
+                    rejected_spans.add(sid)
+                    continue
+                if not isinstance(decision, dict):
+                    raise unconfirmed_error
+                target_num = decision.get("number")
+                raw_quote = decision.get("quote")
+                exact = (
+                    locate_verbatim_consultation_quote(raw_quote, all_spans[sid])
+                    if isinstance(raw_quote, str)
+                    else None
+                )
+                if type(target_num) is not int or target_num not in row_by_num or exact is None:
+                    raise unconfirmed_error
+                target_row = row_by_num[target_num]
+                target_row["status"] = "answered"
+                target_row["evidence"].append({"span_id": sid, "quote": exact})
+            working_payload = _trim_payload_advice_spans(working_payload, rejected_spans)
+            verified = apply_consultation_answer_check(
+                working_payload, {"answers": fixed_rows}, request.blocks,
+                require_exact_quotes=True, enforce_field_grounding=True,
+            )
+            return _backfill_uncovered_consultation_answers(
+                verified, request, client=client, task=task, session=session,
+                ordinal=ordinal, generation=generation, item_usage=item_usage,
+                coverage_warnings=coverage_warnings,
+            )
     except (LeaseLost, ModelPriceWindowError):
         raise
     except Exception as exc:
@@ -780,6 +1275,17 @@ def _check_live_consultation_answers(
             "answer_provider_no_response" if checked is None else "answer_contract_failed"
         )
         raise error from exc
+
+
+def _record_consultation_coverage_warnings(
+    document: CleaningDocument, warnings: list[str]
+) -> None:
+    audit = dict(document.audit_json or {})
+    if warnings:
+        audit["consultation_coverage_warnings"] = list(dict.fromkeys(warnings))
+    else:
+        audit.pop("consultation_coverage_warnings", None)
+    document.audit_json = audit
 
 
 def _batch_artifact_bounds(path: Path) -> tuple[str, int, int, int]:
@@ -930,6 +1436,13 @@ def _model_contract_retry_hint(exc: Exception) -> str:
     ):
         return (
             "先从输入来源块逐字选出能证明本案例已发生事实的背景原文，填入 kind=background 的证据并引用相应块；再据此填写 relevant_background。建议、计划和预期不能充当背景。若原文没有本案例的事实背景和问题证据，就不要输出该案例；不得捏造或借用其他案例的背景，并重新核对所有引文。"
+        )
+    if "缺少background或problem证据" in message:
+        return (
+            '检查每个 case 的 evidence_refs：每个 case 必须至少包含一条 {"kind":"problem","span_id":"..."} '
+            '指向定位该核心问题的 source_spans 编号；若 relevant_background 非空，还必须包含 '
+            '{"kind":"background","span_id":"..."}（无可靠背景则将 relevant_background 设为空数组 []）。'
+            '若某个 case 在原文找不到独立的 problem 编号，将其合并回对应主案例，不要保留缺少 problem 证据的案例。'
         )
     if "原文编号" in message or "建议编号" in message or any(
         label in message for label in ("建议出处", "建议缺少对应", "清洗结果无建议引用")
@@ -2943,6 +3456,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                     source_chunking = dict(document.chunking_json or {})
                     audit = dict(document.audit_json or {})
                     retry_generation = int(audit.get("_realtime_retry_generation") or 0)
+                    audit.pop("consultation_answer_gate", None)
                     audit["model_attempts"] = 1
                     document.audit_json = audit
                     session.commit()
@@ -2966,10 +3480,13 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                             generation=retry_generation,
                             ordinal=document.sequence,
                         )
+                        coverage_warnings: list[str] = []
                         checked_payload = _check_live_consultation_answers(
                             request, payload, client=client, task=task, session=session,
-                            ordinal=document.sequence, generation=retry_generation, item_usage=item_usage,
+                            ordinal=document.sequence, generation=retry_generation,
+                            item_usage=item_usage, coverage_warnings=coverage_warnings,
                         )
+                        _record_consultation_coverage_warnings(document, coverage_warnings)
                         _apply_model_payload(
                             document,
                             batch.strategy_code,
@@ -3011,10 +3528,13 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 generation=retry_generation,
                                 ordinal=document.sequence,
                             )
+                            coverage_warnings = []
                             checked_payload = _check_live_consultation_answers(
                                 request, payload, client=client, task=task, session=session,
-                                ordinal=document.sequence, generation=retry_generation, item_usage=item_usage,
+                                ordinal=document.sequence, generation=retry_generation,
+                                item_usage=item_usage, coverage_warnings=coverage_warnings,
                             )
+                            _record_consultation_coverage_warnings(document, coverage_warnings)
                             _apply_model_payload(
                                 document,
                                 batch.strategy_code,
@@ -3067,7 +3587,8 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                             ):
                                 repair_hint = (
                                     "只修复 consultation-rag-v1 的 JSON/证据契约；"
-                                    "每个案例至少保留 background 与 problem 的可回溯原文证据，"
+                                    "每个案例的 evidence_refs 必须至少包含 kind=problem 的原文编号"
+                                    "（有 relevant_background 时还须包含 kind=background 编号），"
                                     "retrieval_queries 必须为 3~6 条简体中文问法；"
                                     "建议是纪要中对具体问题的原文回答，可无行动；查缺漏和错归，不能替会议作答。"
                                     "不要改变事实、不要新增案例或人物。\n"
@@ -3106,10 +3627,13 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                     generation=retry_generation + 1,
                                     ordinal=document.sequence,
                                 )
+                                coverage_warnings = []
                                 checked_payload = _check_live_consultation_answers(
                                     request, payload, client=client, task=task, session=session,
-                                    ordinal=document.sequence, generation=retry_generation + 1, item_usage=item_usage,
+                                    ordinal=document.sequence, generation=retry_generation + 1,
+                                    item_usage=item_usage, coverage_warnings=coverage_warnings,
                                 )
+                                _record_consultation_coverage_warnings(document, coverage_warnings)
                                 _apply_model_payload(
                                     document,
                                     batch.strategy_code,
@@ -3176,6 +3700,9 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                         retry_generation + 10000, retry_generation + 10001,
                                         retry_generation + 20000, retry_generation + 20001,
                                         retry_generation + 30000, retry_generation + 30001,
+                                        retry_generation + 50000, retry_generation + 50001,
+                                        retry_generation + 60000, retry_generation + 60001,
+                                        retry_generation + 80000, retry_generation + 80001,
                                     )
                                 ]
                             ),
@@ -4396,10 +4923,13 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                 usage["input_tokens"] += int(item_usage.get("prompt_tokens") or 0)
                 usage["output_tokens"] += int(item_usage.get("completion_tokens") or 0)
                 try:
+                    coverage_warnings: list[str] = []
                     checked_payload = _check_live_consultation_answers(
                         request, item["payload"], client=client, task=task, session=session,
-                        ordinal=document.sequence, generation=0, item_usage=item_usage,
+                        ordinal=document.sequence, generation=0,
+                        item_usage=item_usage, coverage_warnings=coverage_warnings,
                     )
+                    _record_consultation_coverage_warnings(document, coverage_warnings)
                     _apply_model_payload(
                         document,
                         batch.strategy_code,
@@ -4496,10 +5026,13 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             )
                             if abort_if_model_task_cancelled(expected_status="validating"):
                                 return False
+                            coverage_warnings = []
                             checked_payload = _check_live_consultation_answers(
                                 request, payload, client=client, task=task, session=session,
-                                ordinal=document.sequence, generation=1, item_usage=item_usage,
+                                ordinal=document.sequence, generation=1,
+                                item_usage=item_usage, coverage_warnings=coverage_warnings,
                             )
+                            _record_consultation_coverage_warnings(document, coverage_warnings)
                             _apply_model_payload(
                                 document,
                                 batch.strategy_code,

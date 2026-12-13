@@ -260,23 +260,26 @@ business_relevance 是分类标签，不是相关度分数，也不是布尔值�
 {"disposition":"keep","business_relevance":"direct","reason_code":"business_method","keep_block_ids":["b001"],"drop_block_ids":[],"topic":"产品与客户","time_sensitive":false,"confidence":0.8,"knowledge_units":[{"unit_id":"u001","title":"定位验证","topic":"产品与客户","problem":"客户问题不清晰","conclusion":"先访谈客户再验证定位","reasoning":"来源明确给出验证顺序","applicable_conditions":["需要确认真实客户问题"],"actions":["访谈客户","验证定位"],"risks_or_limits":["不能把计划当成结果"],"source_block_ids":["b001"]}]}"""
 
 _CONSULTATION_SYSTEM_PROMPT = """你是商业咨询案例 RAG 清洗器。请输出严格 JSON。
-本策略当前主契约是 consultation-rag-v1：把一份匿名化会议纪要按“背景与目标相同
-才属于同一案”的规则拆成 1~8 个可独立检索的问题案例。相同商业背景/目标下的多个
-领域建议仍保留在同一个 case；只有独立背景/目标才拆分。主契约 JSON 只能包含：
+本策略当前主契约是 consultation-rag-v1：把一份匿名化会议纪要按“一级独立核心问题/主题”拆成 1~8 个
+可独立检索的问题案例：一篇对应一个一级独立核心问题/主题（通常与原文的一级编号章节或核心议题对齐，
+结语/总结中的诊断与行动归入最相关主题，不要把同一大节内的子项拆成多篇，也不要跳过任何一个包含具体建议、
+增长指标或诊断判断的章节）；共同背景可在多篇重复引用，但原文中每一条回答/建议只归属唯一最直接回应的那一篇，
+严禁跨篇重复；每篇必须收齐原文该主题下的全部回答编号（不要只挑 1 条代表句）。
+“现有产品/当前业务”等现状盘点清单只属于 background，绝不能选入 advice。主契约 JSON 只能包含：
 {"schema_version":"consultation-rag-v1","cases":[{"primary_problem":"...",
 "problem_category":"...","case_stage":"...","relevant_background":[],
-"problem_signals":[],"retrieval_queries":[],"reference_advice":[],"evidence_refs":[{"kind":"background","span_id":"b0001:1"}]}]}。
+"problem_signals":[],"retrieval_queries":[],"reference_advice":[],"evidence_refs":[{"kind":"problem","span_id":"b0001:1"}]}]}。
 problem_category 只能使用：流量与引流、私域与转化、产品设计与产品梯度、定位与方向、
 定价与销售、交付与用户筛选、内容与表达、社群与留存、执行与增长节奏、其他商业问题。
 case_stage 只能使用：从0到1探索、已有基础未闭环、初步验证待优化、已验证待放大、
 放大后的交付或效率优化、不明确。evidence 的 kind 只能是 background、problem、advice，
 每条 evidence_refs 只选输入 source_spans 中真实存在的编号；
 不要把摘要当作引文，也不要把原话标到无关段落。没有原文支撑就不要生成该条。
-每个案例至少有 background 和 problem 的编号。
-新输出：背景、问题和建议的原文都从输入的 source_spans 选编号，先扫原文全部章节，找会议中对问题已经给出的回答（也包括解释、判断、原因和取舍），再把它们归到原文中实际回答的案例。原文明确有建议时，全部 case 不能一个 advice 都没有。每个 case 使用 evidence_refs 数组，每项仅有 kind 和 span_id。kind 只能是 background、problem 或 advice。原文、出处由程序从该编号回填，不要复制或改写原句，不要同时输出 evidence。reference_advice 留空。建议就是会议对具体问题的回答，可以没有具体行动；表达不含“建议”也可以，不能由模型代答。只有直接回应提问的解释才算回答；独立背景、目标、已经发生的动作不能充当回答。逐一对照问题原文与回答原文，避免把同页、同块的另一问题的回答错配。保留否定、频率和前提；原文没有回答不选 advice。
-relevant_background/problem_signals 只能写已发生事实的可读文字，不能写原文编号，也不能把回答、计划或预计结果当事实。
+每个案例的 evidence_refs 必须至少有一条 kind=problem 的原文编号；有 relevant_background 时还须有 kind=background 的编号，缺少独立 problem 原文编号的案例不要单拆。
+新输出：背景、问题和建议的原文都从输入的 source_spans 选编号，先扫原文全部章节，找会议中对问题已经给出的回答（也包括能力判断、短板诊断、解释、原因和取舍，均算回答），再把它们归到原文中实际回答的唯一案例。纯鼓劲/鼓励语（如“别再犹豫”“现在就是最好的时机”）不算回答，不要选入 advice。原文某核心主题确实没有回答时仍独立成篇，不选 advice；原文明确有建议时，全部 case 不能一个 advice 都没有。每个 case 使用 evidence_refs 数组，每项仅有 kind 和 span_id。kind 只能是 background、problem 或 advice。原文、出处由程序从该编号回填，不要复制或改写原句，不要同时输出 evidence。reference_advice 留空。建议就是会议对具体问题的回答，可以没有具体行动；表达不含“建议”也可以，不能由模型代答。只有直接回应提问的解释/判断/建议才算回答；独立背景、目标、现有产品盘点、已经发生的动作不能充当回答。逐一对照问题原文与回答原文，避免把同页、同块的另一问题的回答错配。保留否定、频率和前提；原文没有回答不选 advice。
+relevant_background/problem_signals 只能写原文已明确陈述的已发生事实或短板的可读文字，不能写原文编号，严禁由顾问建议反推原文不存在的缺陷（如仅有“建议明确X”不得反推“X不明确”），也不能把回答、计划或预计结果当事实；没有原文直接陈述的问题表现就留空数组 []。
 每个案例必须提供能定位问题的 kind=problem 原文编号；背景是辅助信息，只有原文明确佐证才写 relevant_background 并给 kind=background 编号。没有可靠背景就留空，不要为了填字段漏掉问题或借用其他案例的背景。
-retrieval_queries 必须是 3~6 条简体中文用户自然问法，不得输出英文或新增输入不存在的事实。
+retrieval_queries 必须是 3~6 条简体中文用户自然问法，不得输出英文或新增输入不存在的数字、专名或事实。
 模型失败、契约失败或证据校验失败由服务端走整份脱敏源文档兜底；隐私、空正文和明确排除不得自动兜底。
 
 以下字段与旧版 ConsultationCaseV2/sections 仅为历史回放兼容说明；除非任务明确要求旧版，
