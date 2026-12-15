@@ -9,7 +9,7 @@
 | moments-ip-methodology | 朋友圈顾问 IP 方法论 Prompt 与案例增量 | engineering-change | stale_requirements | standard | 0/4 | current | 2026-08-30T15:33:18+08:00 |
 | qwen-batch-cleaning | 千问 Batch 清洗策略验证与轮询修复 | engineering-change | done | high | 5/8 | current | 2026-12-15T16:55:38+08:00 |
 | recent-activity | 最近活动清洗与商业顾问 Chatflow 接入 | feature | stale_requirements | high | 2/4 | current | 2026-12-15T16:55:38+08:00 |
-| tool-examples | 朋友圈与日常写作可配置案例目录 | feature | done | standard | 6/7 | current | 2026-12-15T19:02:43+08:00 |
+| tool-examples | 朋友圈与日常写作可配置案例目录 | feature | done | standard | 6/7 | current | 2026-12-16T00:53:07+08:00 |
 
 ## Functional Module Progress
 
@@ -54,7 +54,7 @@
 | examples-admin-api | done | AC-003, AC-004 | - | `ai_management/api/routers/admin_management.py` |
 | examples-ui | done | AC-002, AC-005 | 登记 YS 验收计费额度变更的影响范围 | `ai_management/test_ui.py` |
 | examples-tests | done | AC-001, AC-003, AC-004, AC-005, AC-006 | 0.108 接管复验：首轮明确单稿润色以三个独立新会话确认素材进入成稿且结束后无残留。 | `tests/test_tool_examples.py`<br>`tests/test_app_routing.py`<br>`tests/test_v2_hardening.py`<br>`tests/test_cleaning_release_contract.py` |
-| examples-docs | done | AC-006 | 0.108 接管复验：首轮明确单稿润色以三个独立新会话确认素材进入成稿且结束后无残留。 | `docs/小程序后端与 AI 管理服务接口对接交互版本.md`<br>`docs/小程序后端与AI管理服务接口对接标准.md`<br>`docs/API与SSE说明.md`<br>`docs/功能与接口索引.md`<br>`docs/README.md`<br>`docs/Dify创建导入绑定与契约测试.md`<br>`docs/architecture/PROFILE.md`<br>`AI管理服务当前状态与后续测试交接.md` |
+| examples-docs | done | AC-006 | Document whole-draft selection and the two regression cases. No changes to the example catalogue. | `docs/小程序后端与 AI 管理服务接口对接交互版本.md`<br>`docs/小程序后端与AI管理服务接口对接标准.md`<br>`docs/API与SSE说明.md`<br>`docs/功能与接口索引.md`<br>`docs/README.md`<br>`docs/Dify创建导入绑定与契约测试.md`<br>`docs/architecture/PROFILE.md`<br>`AI管理服务当前状态与后续测试交接.md` |
 
 ## Status
 

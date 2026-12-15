@@ -988,3 +988,39 @@ This is a semantic change log, not a copy of Git diff.
   - `AI管理服务当前状态与后续测试交接.md`
   - `ai_management/api/routers/tools.py`
   - `tests/test_app_routing.py`
+
+## 2026-12-16T00:11:47+08:00 — Record YS deployment, rollback and regression evidence in the shared handoff. Example catalogue semantics and contracts remain unchanged.
+
+- **Purpose:** Record YS deployment, rollback and regression evidence in the shared handoff. Example catalogue semantics and contracts remain unchanged.
+- **Affected modules:**
+  - `examples-docs — 接口、索引与状态交接文档`
+- **Before:** Isolated rebuild
+- **After:** Official release tracked separately
+- **Impact / Notes:** None
+- **Validation:** Pending
+- **Changed paths:**
+  - `AI管理服务当前状态与后续测试交接.md`
+
+## 2026-12-16T00:29:12+08:00 — Document whole-draft selection and the two regression cases. No changes to the example catalogue.
+
+- **Purpose:** Document whole-draft selection and the two regression cases. No changes to the example catalogue.
+- **Affected modules:**
+  - `examples-docs — 接口、索引与状态交接文档`
+- **Before:** All alternatives could exceed the permitted length
+- **After:** One repair request with independently sized drafts and final checks
+- **Impact / Notes:** None
+- **Validation:** 105 local tests, 2 verified pairs of isolated replays
+- **Changed paths:**
+  - `AI管理服务当前状态与后续测试交接.md`
+
+## 2026-12-16T00:32:03+08:00 — Preserve short-draft expansion. Verify 79, 80, 400 and 401 character boundaries and independent draft selection.
+
+- **Purpose:** Preserve short-draft expansion. Verify 79, 80, 400 and 401 character boundaries and independent draft selection.
+- **Affected modules:**
+  - `examples-docs — 接口、索引与状态交接文档`
+- **Before:** One repair prompt for both directions
+- **After:** Direction-specific repair instruction. No changes to example contracts.
+- **Impact / Notes:** None
+- **Validation:** 105 synthetic checks and two pairs of model replays
+- **Changed paths:**
+  - `AI管理服务当前状态与后续测试交接.md`

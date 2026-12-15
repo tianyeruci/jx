@@ -155,9 +155,9 @@
         "AC-006"
       ],
       "optional": false,
-      "updated_at": "2026-12-15T19:02:43+08:00",
-      "last_change_summary": "0.108 接管复验：首轮明确单稿润色以三个独立新会话确认素材进入成稿且结束后无残留。",
-      "last_changed_at": "2026-12-15T16:54:00+08:00"
+      "updated_at": "2026-12-16T00:53:07+08:00",
+      "last_change_summary": "Document whole-draft selection and the two regression cases. No changes to the example catalogue.",
+      "last_changed_at": "2026-12-16T00:29:12+08:00"
     }
   ],
   "validation_commands": [
@@ -176,13 +176,13 @@
   ],
   "documentation": {
     "status": "current",
-    "last_code_change_at": "2026-12-15T16:53:58+08:00",
-    "last_synced_at": "2026-12-15T16:54:00+08:00",
-    "last_sync_summary": "0.108 接管复验：首轮明确单稿润色以三个独立新会话确认素材进入成稿且结束后无残留。",
+    "last_code_change_at": "2026-12-16T00:29:00+08:00",
+    "last_synced_at": "2026-12-16T00:29:12+08:00",
+    "last_sync_summary": "Document whole-draft selection and the two regression cases. No changes to the example catalogue.",
     "pending_changed_paths": [],
-    "changelog_fingerprint": "6a0c8dec893de182ffc4d85702a2b0974ba4a60497f5c662bdd7dffee0f5108d"
+    "changelog_fingerprint": "f4a667097197d09281fe1c3b11471473ae2379e46a61a8c9654906851957611b"
   },
   "created_at": "2026-08-17T02:18:13+08:00",
-  "updated_at": "2026-12-15T19:02:43+08:00",
+  "updated_at": "2026-12-16T00:53:07+08:00",
   "last_abandon_reason": "独立复核修正完成，重新建立以当前修正工作树为基线的治理周期"
 }

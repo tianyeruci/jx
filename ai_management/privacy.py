@@ -95,7 +95,24 @@ def discover_author_aliases(
         _ROLE_IDENTITY,
     ):
         for match in pattern.finditer(combined):
-            identities.update(_identity_variants(match.group("name")))
+            name = match.group("name")
+            # Weak cues in prose are ambiguous. Explicit author fields, title
+            # owners and supplied names retain their independent authority.
+            if pattern is _BIO_SIGNATURE and re.fullmatch(
+                r"第[零〇一二三四五六七八九十百千万两]+|例如|比如|首先|其次|最后|另外|同时", name
+            ):
+                continue
+            if pattern in (_ROLE_IDENTITY, _INLINE_AUTHOR):
+                start = match.start("name")
+                if combined.startswith(
+                    ("提供的", "推荐的", "编写的", "撰写的", "分享的", "发布的", "整理的"), start
+                ):
+                    continue
+                # A short possessive phrase can fit entirely in the greedy
+                # capture. Protect its owner in later mentions as well.
+                if pattern is _ROLE_IDENTITY and "的" in name:
+                    identities.update(_identity_variants(name.partition("的")[0]))
+            identities.update(_identity_variants(name))
     owner = _TITLE_OWNER.search(title.strip())
     if owner and owner.group("name") in body:
         identities.update(_identity_variants(owner.group("name")))
