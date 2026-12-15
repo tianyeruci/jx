@@ -3497,3 +3497,39 @@ This is a semantic change log, not a copy of Git diff.
   - `ai_management/cleaning.py`
   - `ai_management/workers/tasks/cleaning.py`
   - `knowledge_cleaner/dify.py`
+
+## 2026-12-15T16:23:09+08:00 — 整份发布重试受最高尝试次数约束，停止投递已被替代且已补偿的旧活动，保留新活动和删除标记。
+
+- **Purpose:** 整份发布重试受最高尝试次数约束，停止投递已被替代且已补偿的旧活动，保留新活动和删除标记。
+- **Affected modules:**
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** test_project_delivery.py、隔离 pytest 和 PostgreSQL 专项
+- **Changed paths:**
+  - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-12-15T16:47:42+08:00 — 在已解锁来源的隔离恢复副本连续对账，确认不再投递旧任务，后续成功来源保持可用。
+
+- **Purpose:** 在已解锁来源的隔离恢复副本连续对账，确认不再投递旧任务，后续成功来源保持可用。
+- **Affected modules:**
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** test_project_delivery.py、隔离 pytest 和 PostgreSQL 专项
+- **Changed paths:**
+  - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-12-15T16:54:14+08:00 — 核对正式恢复结果。历史活动补偿已停止重排，成功来源保持可读。
+
+- **Purpose:** 核对正式恢复结果。历史活动补偿已停止重排，成功来源保持可读。
+- **Affected modules:**
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** 恢复演练和正式计数回读
+- **Changed paths:**
+  - `ai_management/workers/tasks/cleaning.py`

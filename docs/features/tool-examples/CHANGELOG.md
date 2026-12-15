@@ -946,3 +946,45 @@ This is a semantic change log, not a copy of Git diff.
   - `ai_management/api/routers/tools.py`
   - `ai_management/test_ui.py`
   - `tests/test_app_routing.py`
+
+## 2026-12-15T16:23:26+08:00 — 按现行 Chatflow 契约测试双工具、清理本次对话。案例列表和会话参数不变。
+
+- **Purpose:** 按现行 Chatflow 契约测试双工具、清理本次对话。案例列表和会话参数不变。
+- **Affected modules:**
+  - `examples-tests — 案例与路由回归测试`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** test_project_delivery 和工具接口回归
+- **Changed paths:**
+  - `tests/test_app_routing.py`
+
+## 2026-12-15T16:47:44+08:00 — 朋友圈首轮明确润色且有素材时选用现有原文直通路径。多稿、等待与续写保持原规划，案例目录不变。
+
+- **Purpose:** 朋友圈首轮明确润色且有素材时选用现有原文直通路径。多稿、等待与续写保持原规划，案例目录不变。
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-tests — 案例与路由回归测试`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** test_project_delivery.py、隔离 pytest 和 PostgreSQL 专项
+- **Changed paths:**
+  - `ai_management/api/routers/tools.py`
+  - `tests/test_app_routing.py`
+
+## 2026-12-15T16:54:00+08:00 — 0.108 接管复验：首轮明确单稿润色以三个独立新会话确认素材进入成稿且结束后无残留。
+
+- **Purpose:** 0.108 接管复验：首轮明确单稿润色以三个独立新会话确认素材进入成稿且结束后无残留。
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-tests — 案例与路由回归测试`
+  - `examples-docs — 接口、索引与状态交接文档`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** YS 断网套件、PostgreSQL 专项及正式回读
+- **Changed paths:**
+  - `AI管理服务当前状态与后续测试交接.md`
+  - `ai_management/api/routers/tools.py`
+  - `tests/test_app_routing.py`

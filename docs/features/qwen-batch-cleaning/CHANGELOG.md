@@ -1215,3 +1215,39 @@ This is a semantic change log, not a copy of Git diff.
   - `ai_management/workers/tasks/model_cleaning.py`
   - `knowledge_cleaner/dify.py`
   - `tests/test_model_cleaning_workflow.py`
+
+## 2026-12-15T16:23:07+08:00 — 单库接管保持通用库和模型配置校验，旧课程入口关闭，分片账本与模型费用处置不变。
+
+- **Purpose:** 单库接管保持通用库和模型配置校验，旧课程入口关闭，分片账本与模型费用处置不变。
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** test_project_delivery.py、隔离 pytest 和 PostgreSQL 专项
+- **Changed paths:**
+  - `ai_management/config.py`
+
+## 2026-12-15T16:47:39+08:00 — 同构建 PostgreSQL 复核账本、任务恢复与并发事务。保留已失去供应商响应的费用预留，未改动既有任务模式。
+
+- **Purpose:** 同构建 PostgreSQL 复核账本、任务恢复与并发事务。保留已失去供应商响应的费用预留，未改动既有任务模式。
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** test_project_delivery.py、隔离 pytest 和 PostgreSQL 专项
+- **Changed paths:**
+  - `ai_management/config.py`
+
+## 2026-12-15T16:54:03+08:00 — 0.108 发布核实同一服务版本、清洗任务回收和旧预留保留，不重复发送。
+
+- **Purpose:** 0.108 发布核实同一服务版本、清洗任务回收和旧预留保留，不重复发送。
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+- **Before:** N/A
+- **After:** N/A
+- **Impact / Notes:** None
+- **Validation:** YS 断网套件、PostgreSQL 专项及正式回读
+- **Changed paths:**
+  - `ai_management/config.py`

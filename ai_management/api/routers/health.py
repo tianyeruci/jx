@@ -35,9 +35,7 @@ def ready(session: Session = Depends(get_session)) -> JSONResponse:
         and settings.dify_summary_profile_app_api_key
     )
     knowledge_configured = bool(
-        settings.dify_knowledge_api_key
-        and settings.dify_general_dataset_id
-        and (settings.app_env == "test" or settings.dify_course_dataset_id)
+        settings.dify_knowledge_api_key.strip() and settings.dify_general_dataset_id.strip()
     )
     configured = apps_configured and knowledge_configured
     dify_reachable = False

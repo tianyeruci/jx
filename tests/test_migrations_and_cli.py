@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from sqlalchemy import create_engine, inspect
 
 ROOT = Path(__file__).parents[1]
@@ -58,12 +59,27 @@ def test_tool_conversation_tables_are_created_and_dropped_by_alembic(tmp_path: P
         engine.dispose()
 
 
-def test_publish_cli_uses_revision_gate_without_schema_mutation(monkeypatch) -> None:
+def test_cli_dry_run_never_opens_database(monkeypatch, capsys) -> None:
     from ai_management import cli
 
-    monkeypatch.setattr(cli, "publish_catalog", lambda *_: {})
     monkeypatch.setattr(cli, "load_catalog", lambda *_: object())
-    called = []
-    monkeypatch.setattr(cli, "assert_schema_current", lambda: called.append(True))
-    assert cli.main(["catalog.md", "--publish"]) == 0
-    assert called == [True]
+    monkeypatch.setattr(cli, "catalog_summary", lambda _: {"count": 0})
+    monkeypatch.setattr(cli, "assert_schema_current", lambda: pytest.fail("unexpected DB access"))
+    assert cli.main(["catalog.md", "--dry-run"]) == 0
+    assert '"count": 0' in capsys.readouterr().out
+
+
+def test_revision_gate_never_creates_schema(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from ai_management import cli
+
+    url = f"sqlite:///{(tmp_path / 'empty.db').as_posix()}"
+    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(database_url=url))
+    with pytest.raises(RuntimeError, match="数据库迁移版本不匹配"):
+        cli.assert_schema_current()
+    engine = create_engine(url)
+    try:
+        assert inspect(engine).get_table_names() == []
+    finally:
+        engine.dispose()

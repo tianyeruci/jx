@@ -621,13 +621,13 @@ def _publish_document(
     previous_activity_document_id = ""
     previous_activity_batch_id = ""
     try:
-        client = _knowledge_client(batch)
         row.status = "processing"
         row.stage = "dify_upload"
         row.attempts += 1
         row.error_code = None
         row.error_message = None
         session.commit()
+        client = _knowledge_client(batch)
         _finish_pending_publication_cleanup(session, client, "cleaning_document", row.id, batch.id)
         prior_receipt = (
             _publication_receipt(
@@ -1255,6 +1255,23 @@ def _publish_source_file_unlocked(
     )
     if not documents:
         return False
+    # An older worker could requeue a fully compensated file forever when
+    # the first child failed twice and its untouched siblings had zero attempts.
+    # Never replay a remote write or touch retained provider IDs in this case.
+    if any(doc.attempts >= 2 for doc in documents) and all(
+        doc.status == "pending"
+        and doc.stage == "retrying"
+        and doc.error_code == "SOURCE_ATOMIC_ROLLBACK"
+        and not doc.dify_document_id
+        and not doc.dify_batch_id
+        for doc in documents
+    ):
+        for doc in documents:
+            doc.status = doc.stage = "failed"
+            doc.retryable = False
+        file_row.status = file_row.outcome = file_row.stage = "failed"
+        session.commit()
+        return False
     if batch.strategy_code == "course_information":
         by_id = {document.id: document for document in documents}
         documents = [
@@ -1309,15 +1326,10 @@ def _publish_source_file_unlocked(
             extra={"file_id": file_row.id},
         )
         session.expire_all()
-        current_documents = list(
-            session.scalars(select(CleaningDocument).where(CleaningDocument.file_id == file_row.id))
-        )
         duplicate_activity = isinstance(exc, DuplicateActivityEventError)
-        retry = (
-            False
-            if duplicate_activity
-            else any(document.attempts < 2 for document in current_documents)
-        )
+        # A retry republishes the entire source. A child that has not yet
+        # run cannot give a sibling another automatic attempt.
+        retry = not duplicate_activity and all(document.attempts < 2 for document in documents)
         _compensate_source_publication(
             session,
             file_row=session.get(CleaningFile, file_row.id),

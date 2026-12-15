@@ -66,7 +66,6 @@ router = APIRouter(
 
 _BASES = {
     "general": {"name": "通用知识库"},
-    "course": {"name": "课程知识库"},
 }
 
 

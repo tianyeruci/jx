@@ -194,7 +194,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
         if (self.cleanup_hour, self.cleanup_minute) != (2, 0):
-            raise ValueError("课程目录夜间刷新必须为 Asia/Shanghai 02:00")
+            raise ValueError("夜间维护时间必须为 Asia/Shanghai 02:00")
         loopback_hosts = {"127.0.0.1", "::1", "localhost"}
         non_loopback = (
             self.bind_host not in loopback_hosts or self.ai_bind_address not in loopback_hosts
@@ -245,11 +245,10 @@ class Settings(BaseSettings):
             "dify_summary_profile_app_api_key",
             "dify_knowledge_api_key",
             "dify_general_dataset_id",
-            "dify_course_dataset_id",
             "bailian_api_key",
         ):
             value = getattr(self, field_name)
-            if not value or any(
+            if not value.strip() or any(
                 marker in value.strip().lower()
                 for marker in ("replace-with", "change-me", "default")
             ):

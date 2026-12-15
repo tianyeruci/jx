@@ -1,5 +1,7 @@
 # API 与 SSE 说明
 
+管理端 GET /internal/v1/admin/knowledge-bases 只列 general。/health/ready 检查四个应用、通用库和依赖可用性，生产模式仍要求 Redis。课程库不参与就绪判定。
+
 > 当前生效（2026-08-14，ADR-036）：商业顾问的新聊天不再推荐课程或学习路线。请求路径和字段不变，`entry-config` 中 `business_advisor.course_recommendation=false`；新 SSE 仅可能发送 `request_started`、`status`、`answer_delta`、`retriever_resources`、`message_end`、`error`。`learning_route`、`course_cards`、`course_recommendation_note` 不再从新聊天发送；下文旧课程事件细节仅用于历史消息和兼容接口说明。
 
 除课程签名跳转和健康检查外，内部接口均要求：
@@ -185,3 +187,7 @@ GET /internal/v1/admin/catalog
 ```
 
 会话审计接口的 `user_id` 是管理人员可见的原始用户 ID，不返回内部 `user_hash`。新聊天列表使用最近一条助手消息的回答、通用引用、token 消耗和首 token/总响应耗时；历史推荐字段仅容错读取。`recommendation_note` 始终返回空字符串，旧库原值不回填、不改写。
+
+### 朋友圈首轮润色
+
+客户端接口和字段不变。已有素材且明确为单稿润色时，服务在会话锁内核对首轮状态，向现有 Chatflow 发送直接润色标记。素材保留为引用数据。续聊、补充中、多稿和其他未明确匹配的请求保留原规划流程。

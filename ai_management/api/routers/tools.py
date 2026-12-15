@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -252,6 +253,38 @@ def _workflow_stream(
     )
 
 
+def _bound_tool_query(query: str, inputs: dict[str, Any], entry: str, remote_id: str) -> str:
+    """Select the existing supplied-text shortcut only after refreshing the session."""
+    if remote_id or entry != "moments_advisor" or inputs.get("type") != "polish":
+        return query
+    if not (inputs.get("source_material") or "").strip():
+        return query
+    request = (inputs.get("request") or "").strip()
+    # Only unambiguous single-draft instructions may skip the planner. Unknown
+    # qualifiers (including delayed generation and references) go through as-is.
+    parts = [s.strip() for s in re.split(r"[，,。；;\n]", request) if s.strip()]
+    if not parts or not re.fullmatch(
+        r"(?:请|帮我|麻烦)?润色(?:一下)?(?:(?:为|成)?(?:一[句段条]|这[段条])?"
+        r"(?:朋友圈(?:文案)?|文案|短文|原文|文字)?)?",
+        parts[0],
+    ):
+        return query
+    parts.extend(
+        s.strip() for s in re.split(r"[，,。；;\n]", inputs.get("constraints") or "") if s.strip()
+    )
+    if any(
+        not re.fullmatch(
+            r"只输出正文|(?:原样)?保留(?:原意|店名|数字|日期|时间|地名|人名|原文信息)|"
+            r"不(?:要)?新增(?:内容|事实|信息)|(?:不超过|最多|控制在)?\d{1,5}字(?:以内|左右)?",
+            part,
+        )
+        for part in parts[1:]
+    ):
+        return query
+    # Do not duplicate, reinterpret or remove the user request or the quoted material.
+    return "润色：\n" + query
+
+
 def _chat_stream(
     *,
     client: DifyAppClient,
@@ -319,7 +352,7 @@ def _chat_stream(
         session.commit()
         remote_id = row.dify_conversation_id
         for item in client.stream_chat(
-            query=query,
+            query=_bound_tool_query(query, inputs, entry, remote_id),
             user=anonymous_user,
             conversation_id=row.dify_conversation_id,
             inputs=inputs,

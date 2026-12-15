@@ -14,7 +14,6 @@ from ...cleaning import active_batch_model_task, maintain_conversion_markdown_ar
 from ...cleaning_operations import mark_business_applied
 from ...config import get_settings
 from ...context import messages_after_summary
-from ...courses import rebuild_snapshot
 from ...db import SessionLocal
 from ...dify import DifyAppClient
 from ...model_cleaning import (
@@ -501,9 +500,19 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
         pending_documents = list(
             session.scalars(
                 select(CleaningDocument)
+                .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)
                 .where(
                     CleaningDocument.status == "pending",
                     CleaningDocument.updated_at <= pending_cutoff,
+                    # Retained rows must not consume the entire bounded recovery page.
+                    CleaningFile.dedupe_released_at.is_(None)
+                    | (
+                        (CleaningFile.stage != "source_deleted")
+                        & (CleaningDocument.stage == "retrying")
+                        & (CleaningDocument.error_code == "SOURCE_ATOMIC_ROLLBACK")
+                        & CleaningDocument.dify_document_id.is_(None)
+                        & CleaningDocument.dify_batch_id.is_(None)
+                    ),
                 )
                 .order_by(CleaningDocument.updated_at, CleaningDocument.sequence)
                 .limit(500)
@@ -511,6 +520,22 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
         )
         for document in pending_documents:
             file_row = session.get(CleaningFile, document.file_id)
+            if file_row and file_row.dedupe_released_at is not None:
+                # A replacement has already superseded this source. The worker
+                # rejects released sources, so retrying would never make progress.
+                # Leave deletion tombstones and remote references intact.
+                if (
+                    file_row.stage != "source_deleted"
+                    and document.stage == "retrying"
+                    and document.error_code == "SOURCE_ATOMIC_ROLLBACK"
+                    and not document.dify_document_id
+                    and not document.dify_batch_id
+                ):
+                    document.status = document.stage = "failed"
+                    document.retryable = False
+                    touched_files.add(str(file_row.id))
+                    touched_batches.add(str(file_row.batch_id))
+                continue
             batch = session.get(CleaningBatch, file_row.batch_id) if file_row else None
             if batch and is_disabled_course_scope(
                 strategy_code=batch.strategy_code,
@@ -1795,12 +1820,6 @@ def _cleanup_conversion_markdown() -> None:
     maintain_conversion_markdown_artifacts(delete_all=not settings.save_conversion_markdown)
 
 
-def _refresh_course_snapshot() -> None:
-    """Rebuild the effective recommendation catalogue from its DB authority."""
-    with SessionLocal() as session:
-        rebuild_snapshot(session)
-
-
 @celery_app.task(name="ai_management.reconcile_cleaning_pipeline")
 def reconcile_cleaning_pipeline() -> dict[str, int]:
     return _reconcile_cleaning_pipeline()
@@ -1818,7 +1837,6 @@ def nightly_maintenance() -> dict[str, bool]:
         ("model_watchdog", _terminalize_stale_model_tasks),
         ("conversion_markdown", _cleanup_conversion_markdown),
         ("system_event_logs", _cleanup_system_event_logs),
-        ("course_snapshot", _refresh_course_snapshot),
     ):
         try:
             function()
@@ -1856,7 +1874,6 @@ __all__ = [
     "_cleanup_conversion_markdown",
     "_cleanup_history",
     "_cleanup_system_event_logs",
-    "_refresh_course_snapshot",
     "_flush_clicks",
     "_queue_deletion",
     "_retry_external_deletions",

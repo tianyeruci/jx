@@ -267,8 +267,10 @@ def test_health_live_is_still_public(service_db) -> None:
         ("test", "", "general-test", "test-knowledge-key", False, 503),
         ("test", "", "", "test-knowledge-key", True, 503),
         ("test", "", "general-test", "", True, 503),
-        ("development", "", "general-test", "test-knowledge-key", True, 503),
-        ("production", "", "general-test", "test-knowledge-key", True, 503),
+        ("development", "", "general-test", "test-knowledge-key", True, 200),
+        ("production", "", "general-test", "test-knowledge-key", True, 200),
+        ("production", "legacy", "", "test-knowledge-key", True, 503),
+        ("production", "", "general-test", "", True, 503),
     ],
 )
 def test_health_ready_requires_reachable_configured_dify(
@@ -288,6 +290,7 @@ def test_health_ready_requires_reachable_configured_dify(
     monkeypatch.setattr(settings, "dify_general_dataset_id", general_dataset_id)
     monkeypatch.setattr(settings, "dify_course_dataset_id", course_dataset_id)
     monkeypatch.setattr(settings, "dify_knowledge_api_key", knowledge_api_key)
+    monkeypatch.setattr(health.cache, "ping", lambda: True)
     monkeypatch.setattr(health.DifyAppClient, "parameters", lambda self: {})
     health.cache.set_json("ai:health:dify", {"reachable": reachable}, ttl=30)
     with TestClient(app) as client:
@@ -295,7 +298,6 @@ def test_health_ready_requires_reachable_configured_dify(
     assert response.status_code == expected_status
     assert response.json()["dify_knowledge_configured"] is (
         bool(knowledge_api_key and general_dataset_id)
-        and (app_env == "test" or bool(course_dataset_id))
     )
     assert response.json()["dify_reachable"] is reachable
 
