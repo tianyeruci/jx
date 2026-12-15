@@ -468,6 +468,8 @@ def _refresh_file_state(session, file_id: str, *, commit: bool = True) -> str:
     row = session.get(CleaningFile, file_id)
     if row is None:
         return "failed"
+    if row.stage == "source_deleted" and row.dedupe_released_at is not None:
+        return "excluded"
     documents = list(
         session.scalars(
             select(CleaningDocument)
@@ -626,9 +628,7 @@ def _publish_document(
         row.error_code = None
         row.error_message = None
         session.commit()
-        _finish_pending_publication_cleanup(
-            session, client, "cleaning_document", row.id, batch.id
-        )
+        _finish_pending_publication_cleanup(session, client, "cleaning_document", row.id, batch.id)
         prior_receipt = (
             _publication_receipt(
                 session, "cleaning_document", row.id, batch.id, row.dify_document_id
@@ -734,6 +734,8 @@ def _publish_document(
                 CleaningBatch.knowledge_base_code == batch.knowledge_base_code,
                 CleaningBatch.strategy_code == batch.strategy_code,
                 CleaningBatch.spec_revision == batch.spec_revision,
+                CleaningFile.dedupe_released_at.is_(None),
+                CleaningDocument.remote_deleted_at.is_(None),
                 CleaningDocument.status == "succeeded",
                 CleaningDocument.id != row.id,
             )
@@ -768,6 +770,9 @@ def _publish_document(
             }
             session.commit()
             return True
+        # A query above may have autoflushed row.audit_json. A new mapping is
+        # required for SQLAlchemy to notice the receipt added after the flush.
+        audit = dict(audit)
         audit["publication_input"] = {
             "content_format": "markdown",
             "content_bytes": len(publication_markdown.encode("utf-8")),
@@ -1149,7 +1154,10 @@ def _compensate_source_publication(
                     session, "cleaning_document", document.id, batch.id, document_id
                 )
                 if operation is not None:
-                    if operation.business_applied_at and operation.resolution != "publication_compensated":
+                    if (
+                        operation.business_applied_at
+                        and operation.resolution != "publication_compensated"
+                    ):
                         continue
                     _compensate_publication_receipt(session, operation, client)
                 elif not _remove_or_disable_document(client, document_id):
@@ -1228,6 +1236,13 @@ def _publish_source_file_unlocked(
     file_row: CleaningFile,
     batch: CleaningBatch,
 ) -> bool:
+    from ...cleaning import lock_live_source
+
+    if not lock_live_source(session, file_row.id):
+        # A concurrent source deletion may have committed after the worker
+        # loaded a pending retry. Do not refresh from that stale snapshot.
+        session.expire(file_row)
+        return False
     documents = list(
         session.scalars(
             select(CleaningDocument)
@@ -1380,6 +1395,7 @@ def process_cleaning_file(self, file_id: str) -> bool:
             claimed = session.execute(
                 update(CleaningFile)
                 .where(CleaningFile.id == file_id)
+                .where(CleaningFile.dedupe_released_at.is_(None))
                 .where(CleaningFile.status.in_(["pending", "processing"]))
                 .where(
                     (CleaningFile.lease_expires_at.is_(None))
@@ -1663,8 +1679,11 @@ def process_cleaning_file(self, file_id: str) -> bool:
                         )
                 duplicate = session.scalar(
                     select(CleaningDocument)
+                    .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)
                     .where(
                         CleaningDocument.content_sha256 == item.content_sha256,
+                        CleaningFile.dedupe_released_at.is_(None),
+                        CleaningDocument.remote_deleted_at.is_(None),
                         CleaningDocument.status.not_in(("failed", "review_required", "excluded")),
                     )
                     .limit(1)
@@ -1982,6 +2001,8 @@ def process_cleaning_document(self, document_id: str) -> bool:
                 return False
             batch = row.file.batch
             file_row = row.file
+            if file_row.dedupe_released_at is not None:
+                return False
             from ...cleaning import _reject_disabled_course_write
 
             try:

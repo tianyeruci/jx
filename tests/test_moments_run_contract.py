@@ -101,6 +101,7 @@ def test_moments_run_preserves_supplied_source_material(service_db, monkeypatch)
             self.calls.append(
                 {"query": query, "user": user, "conversation_id": conversation_id, "inputs": inputs}
             )
+            yield {"event": "message", "task_id": "task-source", "answer": "生成结果"}
             yield {"event": "message_end", "task_id": "task-source", "data": {}}
 
     monkeypatch.setattr(tools, "DifyAppClient", FakeDifyClient)
@@ -128,6 +129,7 @@ def test_moments_run_preserves_supplied_source_material(service_db, monkeypatch)
     assert [line for line in response.text.splitlines() if line.startswith("event:")] == [
         "event: request_started",
         "event: status",
+        "event: answer_delta",
         "event: message_end",
     ]
     assert len(FakeDifyClient.calls) == 1

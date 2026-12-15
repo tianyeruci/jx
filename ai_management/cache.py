@@ -13,6 +13,8 @@ from .config import get_settings
 
 try:
     import redis
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
 except ImportError:  # pragma: no cover - dependency is required in deployment
     redis = None
 
@@ -31,6 +33,10 @@ class Cache:
         self._client = None
         self._memory: dict[str, tuple[float | None, Any]] = {}
         self._memory_lock = threading.RLock()
+        self._volatile: dict[str, int] = {}
+        self._volatile_bytes = 0
+        self._next_sweep = 0.0
+        self._swap_lock = threading.RLock()
         # A failed atomic swap may leave Redis with an older snapshot while
         # this process has a newer DB-derived memory copy.  Never let a later
         # Redis recovery silently resurrect that older value.
@@ -39,7 +45,13 @@ class Cache:
     @property
     def client(self):
         if self._client is None and redis is not None:
-            self._client = redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
+            self._client = redis.Redis.from_url(
+                get_settings().redis_url,
+                decode_responses=True,
+                socket_timeout=1.5,
+                socket_connect_timeout=1.0,
+                retry=Retry(NoBackoff(), 0),
+            )
         return self._client
 
     def ping(self) -> bool:
@@ -48,29 +60,37 @@ class Cache:
         except Exception:
             return False
 
+    def _forget(self, key: str) -> None:
+        """Caller owns _memory_lock. Only set_json TTL values are evictable."""
+        self._volatile_bytes -= self._volatile.pop(key, 0)
+        self._pending_redis_sync.discard(key)
+        self._memory.pop(key, None)
+
+    def _trim_volatile(self, now: float) -> None:
+        if now >= self._next_sweep:
+            self._next_sweep = now + 30
+            for key in tuple(self._volatile):
+                item = self._memory.get(key)
+                if not item or (item[0] is not None and item[0] <= now):
+                    self._forget(key)
+        while len(self._volatile) > 2048 or self._volatile_bytes > 16 * 1024 * 1024:
+            self._forget(next(iter(self._volatile)))
+
     def get_json(self, key: str) -> Any | None:
         with self._memory_lock:
             pending = key in self._pending_redis_sync
             memory_item = self._memory.get(key)
             if memory_item and memory_item[0] and memory_item[0] <= time.time():
-                self._memory.pop(key, None)
+                self._forget(key)
                 memory_item = None
         if pending and memory_item is not None:
-            _, memory_value = memory_item
-            temporary = f"{key}:tmp:{uuid.uuid4().hex}"
-            encoded, _normalized = _encode_json_value(memory_value)
-            try:
-                if self.client:
-                    pipe = self.client.pipeline()
-                    pipe.set(temporary, encoded)
-                    pipe.rename(temporary, key)
-                    pipe.execute()
-                    with self._memory_lock:
-                        self._pending_redis_sync.discard(key)
-                    return memory_value
-            except Exception:
-                return memory_value
-            return memory_value
+            with self._swap_lock:
+                with self._memory_lock:
+                    item = self._memory.get(key) if key in self._pending_redis_sync else None
+                if item is not None:
+                    encoded, _ = _encode_json_value(item[1])
+                    self._publish_snapshot(key, encoded)
+                    return item[1]
         try:
             if self.client:
                 value = self.client.get(key)
@@ -83,7 +103,7 @@ class Cache:
                 return None
             expires_at, value = item
             if expires_at and expires_at <= time.time():
-                self._memory.pop(key, None)
+                self._forget(key)
                 return None
             return value
 
@@ -92,11 +112,20 @@ class Cache:
         try:
             if self.client:
                 self.client.set(key, encoded, ex=ttl)
+                with self._memory_lock:
+                    self._forget(key)
                 return
         except Exception:
             pass
         with self._memory_lock:
-            self._memory[key] = (time.time() + ttl if ttl else None, normalized)
+            now = time.time()
+            self._forget(key)
+            self._memory[key] = (now + ttl if ttl else None, normalized)
+            if ttl:
+                size = len(encoded.encode("utf-8"))
+                self._volatile[key] = size
+                self._volatile_bytes += size
+            self._trim_volatile(now)
 
     def delete(self, key: str) -> None:
         try:
@@ -105,26 +134,32 @@ class Cache:
         except Exception:
             pass
         with self._memory_lock:
-            self._memory.pop(key, None)
+            self._forget(key)
 
     def atomic_json_swap(self, key: str, value: Any) -> None:
-        temporary = f"{key}:tmp:{uuid.uuid4().hex}"
-        encoded, _normalized = _encode_json_value(value)
-        try:
-            if self.client:
-                pipe = self.client.pipeline()
-                pipe.set(temporary, encoded)
-                pipe.rename(temporary, key)
-                pipe.execute()
+        encoded, normalized = _encode_json_value(value)
+        with self._swap_lock:
+            if self._publish_snapshot(key, encoded):
                 return
+            with self._memory_lock:
+                self._forget(key)
+                self._memory[key] = (None, normalized)
+                self._pending_redis_sync.add(key)
+
+    def _publish_snapshot(self, key: str, encoded: str) -> bool:
+        if not self.client:
+            return False
+        temporary = f"{key}:tmp:{uuid.uuid4().hex}"
+        try:
+            pipe = self.client.pipeline()
+            pipe.set(temporary, encoded)
+            pipe.rename(temporary, key)
+            pipe.execute()
         except Exception:
-            pass
-        # Do not retry through set_json here: the cache may have recovered
-        # between calls and then accept an unrelated stale value first.  Keep
-        # the known DB-derived snapshot and sync it atomically on recovery.
+            return False
         with self._memory_lock:
-            self._memory[key] = (None, _normalized)
-            self._pending_redis_sync.add(key)
+            self._forget(key)
+        return True
 
     @contextmanager
     def lock(self, key: str, ttl: int = 300) -> Iterator[LockState]:

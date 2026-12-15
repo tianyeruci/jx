@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from ai_management.model_cleaning import PromptRequest, build_prompt_messages
+from ai_management.models import CleaningOperation
 from ai_management.workers.tasks import model_cleaning as worker
 from knowledge_cleaner.consultation_advice import _scoped_list_quote
 from knowledge_cleaner.consultation_rag import (
@@ -38,7 +39,9 @@ def _base_case(
         "primary_problem": primary_problem,
         "problem_category": "产品设计与产品梯度",
         "case_stage": "已有基础未闭环",
-        "relevant_background": ["已有两百名私域成员和低价试听营"] if background is None else background,
+        "relevant_background": ["已有两百名私域成员和低价试听营"]
+        if background is None
+        else background,
         "problem_signals": ["产品表达与转化引导较弱"] if signals is None else signals,
         "retrieval_queries": (
             [
@@ -110,7 +113,8 @@ def test_v2_source_spans_split_list_items_independently_and_render_one_per_line(
     validated = validate_consultation_rag_response(case_payload, source_blocks=blocks)
     md = render_case_markdown("case_demo_c01", validated.cases[0])
     answer_lines = [
-        line for line in md.split("## 回答", 1)[1].split("## 常见相似案例问法", 1)[0].splitlines()
+        line
+        for line in md.split("## 回答", 1)[1].split("## 常见相似案例问法", 1)[0].splitlines()
         if line.startswith("- ")
     ]
     assert len(answer_lines) == 2
@@ -147,7 +151,12 @@ def test_field_grounding_drops_unsupported_and_reverse_inferred_signals_and_hide
             {
                 "number": 1,
                 "status": "answered",
-                "evidence": [{"span_id": "b0003:1", "quote": "建议明确试听营名称与定位，并完善每日打卡权益。"}],
+                "evidence": [
+                    {
+                        "span_id": "b0003:1",
+                        "quote": "建议明确试听营名称与定位，并完善每日打卡权益。",
+                    }
+                ],
                 "field_support": {
                     "primary_problem_span_ids": ["b0002:1"],
                     "background_support": [["b0001:1"], []],
@@ -173,12 +182,21 @@ def test_field_grounding_drops_unsupported_and_reverse_inferred_signals_and_hide
             {
                 "number": 1,
                 "status": "answered",
-                "evidence": [{"span_id": "b0003:1", "quote": "建议明确试听营名称与定位，并完善每日打卡权益。"}],
+                "evidence": [
+                    {
+                        "span_id": "b0003:1",
+                        "quote": "建议明确试听营名称与定位，并完善每日打卡权益。",
+                    }
+                ],
             }
         ]
     }
     fallback_res = apply_consultation_answer_check(
-        payload, checked_missing_support, blocks, require_exact_quotes=True, enforce_field_grounding=True
+        payload,
+        checked_missing_support,
+        blocks,
+        require_exact_quotes=True,
+        enforce_field_grounding=True,
     )
     fb_case = fallback_res.cases[0]
     assert fb_case.relevant_background == []
@@ -215,7 +233,9 @@ def test_primary_problem_falls_back_to_source_problem_sentence_when_unsupported(
             {
                 "number": 1,
                 "status": "answered",
-                "evidence": [{"span_id": "b0003:1", "quote": "建议在每篇文章末尾固定添加咨询入口。"}],
+                "evidence": [
+                    {"span_id": "b0003:1", "quote": "建议在每篇文章末尾固定添加咨询入口。"}
+                ],
                 "field_support": {
                     "primary_problem_span_ids": [],
                     "background_support": [["b0001:1"]],
@@ -260,7 +280,9 @@ def test_single_owner_rejects_same_advice_span_in_two_cases():
         )
 
 
-def test_coverage_stage4_backfill_80000_handles_assignment_null_and_warning_without_blocking(monkeypatch):
+def test_coverage_stage4_backfill_80000_handles_assignment_null_and_warning_without_blocking(
+    monkeypatch,
+):
     blocks = {
         "b0001": "客户已有稳定内容输出。",
         "b0002": "当前希望完善产品梯队和促单转化。",
@@ -466,7 +488,8 @@ def test_unanswered_topic_still_publishes_without_answer_section():
     assert "## 回答" not in md
 
 
-def test_v1_replay_compatibility_and_generation_80000_settlement():
+@pytest.mark.parametrize("retry", [0, 20])
+def test_v1_replay_compatibility_and_generation_80000_settlement(service_db, retry):
     # v1 span numbering remains explicitly available for legacy replay
     blocks = {
         "b0001": "客户已有百篇原创内容，计划优化低价产品。",
@@ -484,12 +507,24 @@ def test_v1_replay_compatibility_and_generation_80000_settlement():
                 "case_stage": "已有基础未闭环",
                 "relevant_background": ["客户已有百篇原创内容"],
                 "problem_signals": [],
-                "retrieval_queries": ["如何优化入门低价产品", "低价产品怎么做定位", "入门社群怎么加权益"],
+                "retrieval_queries": [
+                    "如何优化入门低价产品",
+                    "低价产品怎么做定位",
+                    "入门社群怎么加权益",
+                ],
                 "reference_advice": ["建议：明确入门产品定位增加每日打卡权益"],
                 "evidence": [
-                    {"kind": "background", "quote": "客户已有百篇原创内容", "source_block_ids": ["b0001"]},
+                    {
+                        "kind": "background",
+                        "quote": "客户已有百篇原创内容",
+                        "source_block_ids": ["b0001"],
+                    },
                     {"kind": "problem", "quote": "计划优化低价产品", "source_block_ids": ["b0001"]},
-                    {"kind": "advice", "quote": "建议：明确入门产品定位增加每日打卡权益", "source_block_ids": ["b0002"]},
+                    {
+                        "kind": "advice",
+                        "quote": "建议：明确入门产品定位增加每日打卡权益",
+                        "source_block_ids": ["b0002"],
+                    },
                 ],
             }
         ],
@@ -497,10 +532,44 @@ def test_v1_replay_compatibility_and_generation_80000_settlement():
     replayed = validate_consultation_rag_response(legacy_payload, source_blocks=blocks)
     assert len(replayed.cases) == 1
 
-    # Verify worker settles 80000 and 80001 generations
-    worker_source = open(worker.__file__, encoding="utf-8").read()
-    assert "retry_generation + 80000" in worker_source
-    assert "retry_generation + 80001" in worker_source
+    # Check the actual projection for both stage-4 attempts, including a nonzero retry.
+    # Projecting a receipt must not release an unverified charge.
+    task = SimpleNamespace(id="task", batch_id="this-batch")
+    document = SimpleNamespace(id="case", sequence=3)
+    rows = [
+        (80000, "case", "this-batch", "succeeded"),
+        (80001, "case", "this-batch", "succeeded"),
+        (80002, "case", "this-batch", "succeeded"),
+        (80000, "another", "this-batch", "succeeded"),
+        (80000, "case", "another-batch", "succeeded"),
+        (80001, "case", "this-batch", "unknown"),
+    ]
+    with service_db() as session:
+        receipts = []
+        for i, (offset, item, batch, state) in enumerate(rows):
+            generation = retry + offset
+            op = CleaningOperation(
+                operation_key=f"operation-{i}",
+                operation_token=f"attempt-{i}",
+                kind="bailian_realtime_call",
+                owner_type="model_task",
+                owner_id=task.id,
+                batch_id=batch,
+                generation=generation,
+                ordinal=document.sequence,
+                request_fingerprint=f"{i:064x}",
+                provider_marker=f"realtime:{task.id}:{item}:{generation}",
+                cost_state="held",
+                state=state,
+            )
+            session.add(op)
+            receipts.append(op)
+        session.commit()
+        worker._apply_realtime_receipts(session, task, document, retry)
+        session.commit()
+        session.expire_all()
+        assert [op.business_applied_at is not None for op in receipts] == [True, True] + [False] * 4
+        assert all(op.cost_state == "held" for op in receipts)
 
 
 def test_retrieval_query_filters_unsupported_numbers_and_proper_nouns():
@@ -678,7 +747,11 @@ def test_synthetic_five_topic_structure_full_coverage_zero_duplication_zero_loca
                         ref["span_id"] for ref in c["evidence_refs"] if ref["kind"] == "problem"
                     ],
                     "background_support": [
-                        [ref["span_id"] for ref in c["evidence_refs"] if ref["kind"] == "background"]
+                        [
+                            ref["span_id"]
+                            for ref in c["evidence_refs"]
+                            if ref["kind"] == "background"
+                        ]
                     ],
                     "problem_signal_support": [],
                 },

@@ -3,9 +3,10 @@ from __future__ import annotations
 import csv
 import io
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.responses import Response, StreamingResponse
@@ -19,11 +20,13 @@ from ...cleaning import (
     STRATEGY_REGISTRY,
     _assert_reopen_capacity,
     _reject_disabled_course_write,
+    active_batch_model_task,
     cleaning_batch_cache_key,
     create_cleaning_batch,
     get_cleaning_batch,
     get_cleaning_item,
     get_cleaning_items,
+    require_retry_source,
     retry_cleaning_file,
     retry_cleaning_item,
     retry_model_contract_item,
@@ -33,7 +36,6 @@ from ...config import get_settings
 from ...courses import rebuild_snapshot
 from ...db import SessionLocal, get_session
 from ...errors import ServiceError
-from ...model_cleaning import get_provider_batch_ids
 from ...models import (
     CleaningBatch,
     CleaningDocument,
@@ -48,6 +50,9 @@ from ...schemas import CleaningReviewDecisionRequest, DeleteDocumentRequest, Doc
 from ...security import require_admin_token, require_internal_token
 from ...services.admin_settings import bump_catalog_revision
 from ...services.bailian_cleanup import (
+    capture_cancelled_receipts,
+    cleanup_batch_ids,
+    clear_confirmed_batch_tasks,
     clear_successful_bailian_file_tasks,
     ensure_bailian_cleanup_tasks,
 )
@@ -570,6 +575,8 @@ def approve_model_task(
         }
     if task.mode != "batch" or task.status != "awaiting_approval":
         raise ServiceError("CONFLICT", "模型任务当前不可批准", 409, False)
+    if task.cleanup_status in {"pending_retry", "manual_intervention_required"}:
+        raise ServiceError("CONFLICT", "上次任务资源仍在清理，请稍后重试", 409, True)
     if candidate_fingerprint != task.candidate_fingerprint:
         raise ServiceError("CONFLICT", "候选集已变化，请重新确认费用", 409, False)
     settings = get_settings()
@@ -682,7 +689,12 @@ def cancel_model_task(
         "validating",
     }:
         raise ServiceError("CONFLICT", "模型任务当前不可取消", 409, False)
-    provider_ids = get_provider_batch_ids(task)
+    # Fence submitters before inspecting their independent operation receipts.
+    task.status = "cancelled"
+    task.lease_token = None
+    task.lease_expires_at = None
+    ready = capture_cancelled_receipts(session, task)
+    provider_ids = cleanup_batch_ids(task)
     provider_file_ids = {
         *(task.provider_input_file_ids or []),
         *(task.provider_output_file_ids or []),
@@ -717,10 +729,19 @@ def cancel_model_task(
         document.stage = "review"
         document.error_code = "MODEL_TASK_CANCELLED"
         document.error_message = "管理员已取消模型任务，条目需复核或重新上传"
-    task.status = "cancelled"
     batch.status = "partially_completed"
+    if not ready:
+        session.commit()
+        return {"task_id": task.id, "status": task.status}
     task.cleanup_status = "pending_retry" if (provider_ids or provider_file_ids) else "completed"
     if provider_ids or provider_file_ids:
+        # This short claim bridges the commit and the synchronous cancellation.
+        # A crashed administrator request leaves durable, expiring cleanup work.
+        claim = uuid4().hex
+        task.lease_token = claim
+        task.lease_expires_at = datetime.now(timezone.utc) + timedelta(
+            seconds=60 * (len(provider_ids) + 1)
+        )
         ensure_bailian_cleanup_tasks(
             session,
             task,
@@ -755,7 +776,7 @@ def cancel_model_task(
                 for field in ("output_file_id", "error_file_id"):
                     if cancelled.get(field):
                         file_ids.add(str(cancelled[field]))
-                provider_status = str(cancelled.get("status") or "cancelled")
+                provider_status = str(cancelled.get("status") or "unknown")
                 if provider_status not in {"completed", "failed", "expired", "cancelled"}:
                     pending_batch_ids.add(provider_id)
                     cancel_errors[provider_id] = (
@@ -769,10 +790,28 @@ def cancel_model_task(
                 client.close()
 
         task = session.scalar(
-            select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
+            select(ModelCleaningTask)
+            .where(
+                ModelCleaningTask.id == task_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if task is None:
             raise ServiceError("VALIDATION_ERROR", "模型任务不存在", 404, False)
+        expires = task.lease_expires_at
+        if (
+            task.status != "cancelled"
+            or task.lease_token != claim
+            or expires is None
+            or expires.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
+        ):
+            return {"task_id": task.id, "status": task.status}
+        task.lease_token = None
+        task.lease_expires_at = None
+        clear_confirmed_batch_tasks(session, task.id, set(provider_ids) - pending_batch_ids)
+        task.provider_batch_ids = sorted(pending_batch_ids)
+        task.provider_batch_id = task.provider_batch_ids[0] if pending_batch_ids else None
         if pending_batch_ids:
             task.cleanup_status = "pending_retry"
             ensure_bailian_cleanup_tasks(
@@ -821,8 +860,8 @@ def cancel_model_task(
                 if cleanup_client is not None:
                     cleanup_client.close()
             task.cleanup_status = "pending_retry" if cleanup_failed else "completed"
+            clear_successful_bailian_file_tasks(session, deleted_file_ids)
             if not cleanup_failed:
-                clear_successful_bailian_file_tasks(session, deleted_file_ids)
                 task.provider_batch_ids = []
                 task.provider_batch_id = None
                 task.provider_input_file_ids = []
@@ -835,6 +874,32 @@ def cancel_model_task(
     return {"task_id": task.id, "status": task.status}
 
 
+def _lock_shard_for_action(
+    session: Session, batch_id: str, shard_id: str
+) -> DifyPublicationShard | None:
+    file_id = session.scalar(
+        select(DifyPublicationShard.file_id)
+        .join(CleaningFile)
+        .where(
+            DifyPublicationShard.id == shard_id,
+            CleaningFile.batch_id == batch_id,
+        )
+    )
+    if file_id is None:
+        return None
+    require_retry_source(session, file_id)
+    shard = session.scalar(
+        select(DifyPublicationShard)
+        .where(DifyPublicationShard.id == shard_id, DifyPublicationShard.file_id == file_id)
+        .execution_options(populate_existing=True)
+        .options(selectinload(DifyPublicationShard.documents))
+        .with_for_update()
+    )
+    if shard is not None and shard.remote_deleted_at is not None:
+        raise ServiceError("CONFLICT", "该分片已删除，不能重新发布", 409, False)
+    return shard
+
+
 @router.post("/{kb_code}/upload-batches/{batch_id}/shards/{shard_id}/retry")
 def retry_publication_shard(
     kb_code: str,
@@ -844,14 +909,7 @@ def retry_publication_shard(
 ) -> dict[str, Any]:
     _assert_reopen_capacity(session, batch_id)
     _dataset_id(kb_code)
-    shard = session.scalar(
-        select(DifyPublicationShard)
-        .join(CleaningFile)
-        .where(
-            DifyPublicationShard.id == shard_id,
-            CleaningFile.batch_id == batch_id,
-        )
-    )
+    shard = _lock_shard_for_action(session, batch_id, shard_id)
     batch = session.get(CleaningBatch, batch_id)
     if (
         shard is None
@@ -885,14 +943,7 @@ def replace_publication_shard(
 ) -> dict[str, Any]:
     _assert_reopen_capacity(session, batch_id)
     _dataset_id(kb_code)
-    shard = session.scalar(
-        select(DifyPublicationShard)
-        .join(CleaningFile)
-        .where(
-            DifyPublicationShard.id == shard_id,
-            CleaningFile.batch_id == batch_id,
-        )
-    )
+    shard = _lock_shard_for_action(session, batch_id, shard_id)
     batch = session.get(CleaningBatch, batch_id)
     if (
         shard is None
@@ -1207,6 +1258,29 @@ def delete_document(
     actual_name = _document_name(matches[0])
     if payload.confirm_name != actual_name:
         raise ServiceError("CONFLICT", "confirm_name 与当前文档名称不一致", 409, False)
+    sources = session.scalars(
+        select(CleaningFile)
+        .join(CleaningBatch, CleaningBatch.id == CleaningFile.batch_id)
+        .where(
+            CleaningBatch.knowledge_base_code == kb_code,
+            CleaningFile.documents.any(CleaningDocument.dify_document_id == document_id)
+            | CleaningFile.publication_shards.any(
+                DifyPublicationShard.dify_document_id == document_id
+            ),
+        )
+        .order_by(CleaningFile.id)
+        .with_for_update(of=CleaningFile)
+        .execution_options(populate_existing=True)
+        .options(
+            selectinload(CleaningFile.documents), selectinload(CleaningFile.publication_shards)
+        )
+    ).all()
+    for source in sources:
+        if source.lease_token or any(
+            item.status not in {"succeeded", "excluded", "review_required", "failed"}
+            for item in (*source.documents, *source.publication_shards)
+        ):
+            raise ServiceError("CONFLICT", "同源内容尚未处理完毕，请稍后重试", 409, True)
     client = _client(kb_code)
     try:
         client.delete_document(document_id)
@@ -1214,26 +1288,20 @@ def delete_document(
         raise ServiceError("DIFY_UNAVAILABLE", "Dify 删除失败，未标记为成功", 502, True) from exc
     finally:
         client.close()
-    local_document = session.scalar(
-        select(CleaningDocument)
-        .where(CleaningDocument.dify_document_id == document_id)
-        .options(selectinload(CleaningDocument.file))
-    )
-    if local_document is not None:
-        local_document.remote_deleted_at = datetime.now(timezone.utc)
-        local_document.dify_document_id = None
-        for shard in session.scalars(
-            select(DifyPublicationShard).where(DifyPublicationShard.dify_document_id == document_id)
-        ):
-            shard.remote_deleted_at = datetime.now(timezone.utc)
-            shard.dify_document_id = None
-        if local_document.file and not any(
-            item.dify_document_id
-            for item in local_document.file.documents
-            if item.id != local_document.id
-        ):
-            local_document.file.dedupe_released_at = datetime.now(timezone.utc)
+    if sources:
+        deleted_at = datetime.now(timezone.utc)
+        for source in sources:
+            # Several items can belong to the same Dify document.
+            members = (*source.documents, *source.publication_shards)
+            for member in members:
+                if member.dify_document_id == document_id:
+                    member.remote_deleted_at = deleted_at
+                    member.dify_document_id = None
+            if not any(member.dify_document_id for member in members):
+                source.dedupe_released_at = deleted_at
         session.commit()
+        for batch_id in {source.batch_id for source in sources}:
+            cache.delete(cleaning_batch_cache_key(batch_id))
     record_event(
         level="INFO",
         category="operation",
@@ -1268,6 +1336,8 @@ def delete_uploaded_source(
             CleaningFile.id == file_id,
             CleaningBatch.knowledge_base_code == kb_code,
         )
+        .with_for_update(of=CleaningFile)
+        .execution_options(populate_existing=True)
         .options(
             selectinload(CleaningFile.documents),
             selectinload(CleaningFile.publication_shards),
@@ -1277,6 +1347,20 @@ def delete_uploaded_source(
         raise ServiceError("VALIDATION_ERROR", "上传源文件不存在", 404, False)
     if payload.confirm_name != file_row.original_filename:
         raise ServiceError("CONFLICT", "confirm_name 与上传源文件名不一致", 409, False)
+    if (
+        file_row.lease_token
+        # During validation, pending repairs still belong to a live Batch.
+        or (
+            any(item.status == "awaiting_model" for item in file_row.documents)
+            and session.scalar(select(active_batch_model_task(file_row.batch_id)))
+        )
+        or any(
+            item.status in {"processing", "staged", "model_processing", "shard_indexing"}
+            for item in file_row.documents
+        )
+        or any(item.status == "shard_indexing" for item in file_row.publication_shards)
+    ):
+        raise ServiceError("CONFLICT", "当前来源正在处理，请等待本轮操作结束后重试", 409, True)
     ids = {str(item.dify_document_id) for item in file_row.documents if item.dify_document_id} | {
         str(item.dify_document_id) for item in file_row.publication_shards if item.dify_document_id
     }
@@ -1296,7 +1380,9 @@ def delete_uploaded_source(
                 if item.dify_document_id == document_id:
                     item.remote_deleted_at = datetime.now(timezone.utc)
                     item.dify_document_id = None
-            session.commit()
+            # Keep the source lock across all remote deletions. A retry can
+            # safely acknowledge an already absent ID through the 404 path.
+            session.flush()
     except Exception as exc:
         raise ServiceError("DIFY_UNAVAILABLE", "源文件仍有知识库文档未删除", 502, True) from exc
     finally:
@@ -1320,6 +1406,16 @@ def delete_uploaded_source(
     file_row.status = "excluded"
     file_row.outcome = "excluded"
     file_row.stage = "source_deleted"
+    # Retain completed/failed/review history. Cancel only unclaimed work
+    # so it cannot consume capacity or be requeued by the watchdog.
+    for item in file_row.documents:
+        if item.status in {"pending", "awaiting_model", "shard_pending"}:
+            item.status = "excluded"
+            item.stage = "source_deleted"
+            item.retryable = False
+    for shard in file_row.publication_shards:
+        if shard.status == "shard_pending":
+            shard.status = "excluded"
     batch_outcomes = list(
         session.scalars(
             select(CleaningFile.outcome)

@@ -70,6 +70,9 @@ class DifyKnowledgeClient:
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             timeout=timeout,
             transport=transport,
+            # The indexing loop sleeps 2s, near the upstream idle timeout.
+            # Reuse connections for fast paginated reads, not across long polls.
+            limits=httpx.Limits(keepalive_expiry=1.0),
         )
 
     def close(self) -> None:
@@ -245,6 +248,9 @@ class DifyKnowledgeClient:
         while time.monotonic() < deadline:
             try:
                 data = read_status()
+                # A successful poll ends this interruption. A later disconnect
+                # gets its own retry, still bounded by the original deadline.
+                retry_available = True
             except (httpx.ReadError, httpx.RemoteProtocolError):
                 # Retry only the status read for the same document. Never create again
                 # here; a second interruption goes through existing failure handling.

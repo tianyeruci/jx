@@ -14,11 +14,19 @@ class Base(DeclarativeBase):
 
 settings = get_settings()
 connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
+# A full chat burst previously opened up to 15 connections but discarded
+# ten on check-in. Keep the original ceiling and reuse those connections.
+pool_options = (
+    {"pool_size": 15, "max_overflow": 0, "pool_use_lifo": True}
+    if settings.database_url.startswith("postgresql")
+    else {}
+)
 engine = create_engine(
     settings.database_url,
     pool_pre_ping=True,
     hide_parameters=True,
     connect_args=connect_args,
+    **pool_options,
 )
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
 

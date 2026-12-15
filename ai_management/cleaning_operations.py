@@ -26,6 +26,24 @@ class ModelPriceWindowError(ValueError):
     """Paid request was refused locally before any provider send."""
 
 
+class ModelDispatchBlocked(ValueError):
+    """An unresolved operation or a budget boundary. No content verdict."""
+
+    def __init__(self, message: str, *, budget: bool = False):
+        super().__init__(message)
+        self.code = "MODEL_BUDGET_EXCEEDED" if budget else "MODEL_RETRY_RECONCILIATION_REQUIRED"
+
+
+MODEL_DISPATCH_ERRORS = frozenset(
+    {
+        "MODEL_PRICE_WINDOW_INVALID",
+        "MODEL_BUDGET_EXCEEDED",
+        "MODEL_DAILY_BUDGET_EXCEEDED",
+        "MODEL_RETRY_RECONCILIATION_REQUIRED",
+    }
+)
+
+
 @dataclass(frozen=True)
 class AdmissionResult:
     acquired: bool
@@ -490,6 +508,8 @@ def prepare_operation(
         )
     )
     if unresolved is not None:
+        if kind == "bailian_realtime_call":
+            raise ModelDispatchBlocked("owner 存在未解决的 sending/unknown 操作，禁止新一代发送")
         raise ValueError("owner 存在未解决的 sending/unknown 操作，禁止新一代发送")
     settled_source = session.scalar(
         select(CleaningOperation.id).where(
@@ -605,7 +625,7 @@ def admit_operation(
     paid = operation.kind not in {"bailian_file_upload", "dify_document_create"}
     if paid:
         if operation.input_price_per_million is None or operation.output_price_per_million is None:
-            raise ValueError("缺少不可变价格快照")
+            raise ModelPriceWindowError("缺少不可变价格快照")
         if (
             not operation.price_model
             or not operation.price_mode
@@ -614,7 +634,7 @@ def admit_operation(
             or not operation.price_effective_date
             or not operation.price_valid_until
         ):
-            raise ValueError("价格快照不完整")
+            raise ModelPriceWindowError("价格快照不完整")
         input_rate = Decimal(str(operation.input_price_per_million))
         output_rate = Decimal(str(operation.output_price_per_million))
         if (
@@ -623,7 +643,7 @@ def admit_operation(
             or input_rate <= 0
             or output_rate <= 0
         ):
-            raise ValueError("价格必须为有限正数")
+            raise ModelPriceWindowError("价格必须为有限正数")
     if (operation.acceptance_run_id is None) != (operation.acceptance_run_fingerprint is None) or (
         operation.acceptance_run_id is not None and operation.acceptance_run_limit is None
     ):
@@ -667,7 +687,7 @@ def admit_operation(
             raise ValueError("operation cost 非法")
         daily += amount
     if paid and daily + _legacy_proxy(session, day) + cost > daily_limit:
-        raise ValueError("当日模型预算不足")
+        raise ModelDispatchBlocked("当日模型预算不足", budget=True)
     if operation.acceptance_run_id:
         _advisory_lock(session, f"run:{operation.acceptance_run_id}")
         run_rows = session.execute(
@@ -691,7 +711,7 @@ def admit_operation(
                     raise ValueError("run settled operation 缺少 actual cost")
                 run_total += Decimal(str(amount))
         if run_total + cost > Decimal(str(operation.acceptance_run_limit)):
-            raise ValueError("验收运行预算不足")
+            raise ModelDispatchBlocked("验收运行预算不足", budget=True)
     claimed = session.execute(
         update(CleaningOperation)
         .where(

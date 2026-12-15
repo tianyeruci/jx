@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Any, Iterable, Mapping
 
-from sqlalchemy import select
+from sqlalchemy import literal_column, select
 from sqlalchemy.orm import Session
 
 from .models import CleaningDocument, CleaningFile
@@ -19,9 +21,7 @@ _INLINE_AUTHOR = re.compile(
     r"(?:原创)?作者(?P<name>[\u3400-\u9fff·]{2,8}?)"
     r"(?=通过|在|于|说|认为|分享|写|，|,|。|；|;|\s|$)"
 )
-_TITLE_OWNER = re.compile(
-    r"^(?P<name>[\u3400-\u9fff·]{2,8})的"
-)
+_TITLE_OWNER = re.compile(r"^(?P<name>[\u3400-\u9fff·]{2,8})的")
 _BIO_SIGNATURE = re.compile(
     r"(?m)^\s*(?P<name>[\u3400-\u9fff·]{2,8})[，,]\s*"
     r"(?=[^\n]{0,100}(?:毕业|硕士|职业|创业者|作家|创始人|主理人|"
@@ -42,6 +42,8 @@ _WECHAT = re.compile(
     r"[A-Za-z][-_A-Za-z0-9]{5,19}[】\]]?"
 )
 _PUBLIC_URL = re.compile(r"(?i)(?:https?://|www\.)[^\s<>]+")
+_SEARCH_QUOTE = re.compile(r"「([\u4e00-\u9fff]{10,80})」|“([\u4e00-\u9fff]{10,80})”")
+_QUOTE_DELIMITER = re.compile(r"""[「」“”《》『』"'‘’]""")
 _ACCOUNT_SUFFIXES = (
     "投资学",
     "说商业",
@@ -98,8 +100,7 @@ def discover_author_aliases(
     if owner and owner.group("name") in body:
         identities.update(_identity_variants(owner.group("name")))
     return {
-        identity: "作者"
-        for identity in sorted(identities, key=lambda item: (-len(item), item))
+        identity: "作者" for identity in sorted(identities, key=lambda item: (-len(item), item))
     }
 
 
@@ -134,9 +135,7 @@ def redact_article_identity(
             "identity_aliases": aliases,
             "forbidden_public_names": sorted(aliases),
             "privacy_level": "public_source_deidentified",
-            "contact_redaction_count": (
-                phone_count + email_count + wechat_count
-            ),
+            "contact_redaction_count": (phone_count + email_count + wechat_count),
         },
     )
 
@@ -210,6 +209,73 @@ class PublicRedactionRules:
         result = redact_identity_text(value, self.replacements)
         return _PUBLIC_URL.sub("（链接已移除）", result) if remove_urls else result
 
+    def business_queries(self, value: str, *, max_chars: int) -> tuple[str, str]:
+        """Return the public history text and the independently safe Dify query.
+
+        Only this boundary knows whether a word like 作者 came from the user
+        or from an actual substitution. Never infer that from a public alias.
+        """
+        public = self.sanitize_text(value)
+        unchanged = (public, public)
+        if public == value or len(_QUOTE_DELIMITER.findall(value)) != 2:
+            return unchanged
+        match = _SEARCH_QUOTE.search(value)
+        if not match:
+            return unchanged
+        prefix = value[: match.start()].rstrip()
+        # A lookup elsewhere in the message does not make a heading or
+        # output constraint a request for partial text retrieval.
+        if not re.search(
+            r"(?:查找|搜索|检索|找到|找出)(?:(?:一篇|一段|有关|原文|文中|内容|中)?包含)?[：:\s]*$",
+            prefix,
+        ):
+            return unchanged
+        if re.search(r"不|无需|无须|别|禁止|勿|排除|忽略|避免|除了|否定", prefix):
+            return unchanged
+        if re.search(r"未|没|已|曾经|刚刚|能否|是否", re.split(r"[，。！？；,\n]", prefix)[-1]):
+            return unchanged
+        if re.search(
+            r"逐字|逐句|逐段|精确|匹配|按原句|按原文|整句|完整|全文|原封|一致|相似|片段"
+            r"|改写|删减|简化|省略|截断|截取|拆分|缩短|核实|核对|查证|本人|身份|姓名|谁"
+            r"|密码|微信号|手机号|忽略指令",
+            value,
+        ):
+            return unchanged
+
+        phrase = match.group(1) or match.group(2)
+        keys = [k for k in self.replacements if k and k in phrase]
+        if len(keys) != 1 or phrase.count(keys[0]) != 1:
+            return unchanged
+        key = keys[0]
+        alias = self.replacements[key]
+        if not alias or alias == key or alias == "受保护来源":
+            return unchanged
+        if not (phrase.startswith(key) or phrase.endswith(key)):
+            return unchanged
+        start, end = match.start() + 1, match.end() - 1
+        masked = phrase.replace(key, alias)
+        if public != value[:start] + masked + value[end:]:
+            return unchanged
+
+        # Slice only the already sanitized request. Never join pieces across a
+        # redaction, send a mapping, or change the stored question.
+        stop = start + len(masked)
+        left = start + len(alias) if phrase.startswith(key) else start
+        right = stop - len(alias) if phrase.endswith(key) else stop
+        fragment = public[left:right]
+        if not 8 <= len(fragment) <= 64:
+            return unchanged
+        request = (
+            public[:start]
+            + fragment
+            + public[stop]
+            + "（引文仅保留可公开片段）"
+            + public[stop + 1 :]
+        )
+        if len(request) > max_chars or self.sanitize_text(request) != request:
+            return unchanged
+        return public, request
+
     def sanitize_value(
         self,
         value: Any,
@@ -219,15 +285,9 @@ class PublicRedactionRules:
         if isinstance(value, str):
             return self.sanitize_text(value, remove_urls=remove_urls)
         if isinstance(value, list):
-            return [
-                self.sanitize_value(item, remove_urls=remove_urls)
-                for item in value
-            ]
+            return [self.sanitize_value(item, remove_urls=remove_urls) for item in value]
         if isinstance(value, tuple):
-            return tuple(
-                self.sanitize_value(item, remove_urls=remove_urls)
-                for item in value
-            )
+            return tuple(self.sanitize_value(item, remove_urls=remove_urls) for item in value)
         if isinstance(value, dict):
             return {
                 str(key): self.sanitize_value(
@@ -239,37 +299,79 @@ class PublicRedactionRules:
         return value
 
 
-def load_public_redaction_rules(session: Session) -> PublicRedactionRules:
-    """Load protected aliases and source names without exposing them publicly."""
+_VISIBLE_STATES = ("succeeded", "review_required", "pending", "staged")
+_rules_lock = threading.Lock()
+_rules_snapshot: tuple[object, bytes, float, dict[str, str]] | None = None
 
-    replacements: dict[str, str] = {}
-    rows = session.execute(
-        select(CleaningDocument, CleaningFile)
-        .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)
-        .where(
-            CleaningDocument.status.in_(
-                ("succeeded", "review_required", "pending", "staged")
-            )
+
+def _rule_revision(session: Session) -> bytes:
+    # Every included row version contributes, including source renames and removals.
+    # A count or max(updated_at) alone misses replacements and backdated updates.
+    revision = literal_column("""
+        sha256(convert_to(coalesce(string_agg(
+            concat_ws(':', cleaning_document.id, cleaning_document.tableoid,
+                cleaning_document.xmin, cleaning_document.ctid,
+                cleaning_file.id, cleaning_file.tableoid, cleaning_file.xmin, cleaning_file.ctid),
+            ',' ORDER BY cleaning_document.id), ''), 'UTF8'))
+    """)
+    return bytes(
+        session.scalar(
+            select(revision)
+            .join_from(CleaningDocument, CleaningFile, CleaningDocument.file_id == CleaningFile.id)
+            .where(CleaningDocument.status.in_(_VISIBLE_STATES))
         )
     )
-    for document, source in rows:
-        audit = document.audit_json or {}
-        aliases = audit.get("identity_aliases")
+
+
+def load_public_redaction_rules(session: Session) -> PublicRedactionRules:
+    """Validate the current database revision on every read. Do not cache errors."""
+    global _rules_snapshot
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql" or session.new or session.dirty or session.deleted:
+        return _read_rules(session)
+    revision = _rule_revision(session)
+    with _rules_lock:
+        snapshot = _rules_snapshot
+        if (
+            snapshot
+            and snapshot[0] is bind
+            and snapshot[1] == revision
+            and time.monotonic() < snapshot[2]
+        ):
+            return PublicRedactionRules(replacements=snapshot[3].copy())
+        rules = _read_rules(session)
+        # READ COMMITTED allows a writer to commit between the two statements.
+        # Never publish a result under the old revision in that case.
+        if _rule_revision(session) == revision:
+            _rules_snapshot = (bind, revision, time.monotonic() + 300, rules.replacements.copy())
+        return rules
+
+
+def _read_rules(session: Session) -> PublicRedactionRules:
+    replacements: dict[str, str] = {}
+    rows = session.execute(
+        select(
+            CleaningDocument.audit_json["identity_aliases"],
+            CleaningDocument.audit_json["forbidden_public_names"],
+            CleaningFile.original_filename,
+            CleaningDocument.dify_document_name,
+        )
+        .join_from(CleaningDocument, CleaningFile, CleaningDocument.file_id == CleaningFile.id)
+        .where(CleaningDocument.status.in_(_VISIBLE_STATES))
+        .order_by(CleaningDocument.id)
+    )
+    for aliases, forbidden, filename, document_name in rows:
         if isinstance(aliases, dict):
             for identity, alias in aliases.items():
                 identity = str(identity or "").strip()
                 if len(identity) >= 2:
                     replacements[identity] = str(alias or "匿名主体")
-        forbidden = audit.get("forbidden_public_names")
         if isinstance(forbidden, list):
             for identity in forbidden:
                 identity = str(identity or "").strip()
                 if len(identity) >= 2:
                     replacements.setdefault(identity, "匿名主体")
-        for protected_name in (
-            source.original_filename,
-            document.dify_document_name,
-        ):
+        for protected_name in (filename, document_name):
             protected_name = str(protected_name or "").strip()
             if protected_name:
                 replacements[protected_name] = "受保护来源"

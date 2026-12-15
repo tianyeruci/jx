@@ -3437,3 +3437,63 @@ This is a semantic change log, not a copy of Git diff.
 - **Changed paths:**
   - `ai_management/cleaning.py`
   - `ai_management/workers/tasks/cleaning.py`
+
+## 2026-12-15T09:12:53+08:00 — 同步共享清洗与索引轮询的恢复条件
+
+- **Purpose:** 同步共享清洗与索引轮询的恢复条件
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** 旧轮询连接可能在空闲后失效，并发删除还可能留下待发布的过期快照。
+- **After:** 按原截止时间处理轮询断连，成功后恢复下次断连的重试机会。发布前核对源文件，排除已删除或已释放去重的资料。
+- **Impact / Notes:** 见 docs/YS-服务验收V3续验进度-2026-12-14.md 的 0.104、0.103 和 0.102，保留历史输入后移及正式范围约束。
+- **Validation:** YS 隔离专项及 PostgreSQL 回归见 quote3_check.json、quote3_pg.json。正式写作与重发回读见 ys_postcheck.json、ys_republished.json。
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+  - `knowledge_cleaner/dify.py`
+
+## 2026-12-15T09:44:43+08:00 — 确认活动与引用的检索边界
+
+- **Purpose:** 确认活动与引用的检索边界
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** 普通检索需要区分案例与活动。
+- **After:** 正式顾问普通引用分支排除活动和咨询案例，活动专用分支保持原有配置。
+- **Impact / Notes:** 参见 docs/YS-服务验收V3续验进度-2026-12-14.md 0.105。
+- **Validation:** biz_before、biz_final1、biz_final2 对照正式应用。
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+  - `knowledge_cleaner/dify.py`
+
+## 2026-12-15T10:18:21+08:00 — 确认活动不进入朋友圈的文章证据
+
+- **Purpose:** 确认活动不进入朋友圈的文章证据
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** 朋友圈原检索条件未明确限定文章。
+- **After:** 工作流按类型筛选后再核验文章，活动和咨询案例不能充当成稿依据。活动入口保持。
+- **Impact / Notes:** 参见 docs/YS-服务验收V3续验进度-2026-12-14.md 的 0.106。
+- **Validation:** mom_green、mom_replayed、mom_reconciled、mom_final1、mom_final2。
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+  - `knowledge_cleaner/dify.py`
+
+## 2026-12-15T10:30:59+08:00 — 登记 YS 验收计费额度变更的影响范围
+
+- **Purpose:** 登记 YS 验收计费额度变更的影响范围
+- **Affected modules:**
+  - `activity-cleaning — 活动清洗策略`
+  - `cleaning-publication — 清洗发布与 metadata`
+- **Before:** 原模型验收累计上限为 20 元。
+- **After:** 独立验收网关累计上限为 30 元，余额 12.170113 元。
+- **Impact / Notes:** 未改变活动流程、索引和数据，验收计费上限增加后未发起付费请求。
+- **Validation:** limit_stage、limit_activated、limit_current 及 0.107 验收记录。
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/workers/tasks/cleaning.py`
+  - `knowledge_cleaner/dify.py`

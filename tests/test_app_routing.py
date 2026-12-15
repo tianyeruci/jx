@@ -254,7 +254,14 @@ def test_health_live_is_still_public(service_db) -> None:
 
 
 @pytest.mark.parametrize(
-    ("app_env", "course_dataset_id", "general_dataset_id", "knowledge_api_key", "reachable", "expected_status"),
+    (
+        "app_env",
+        "course_dataset_id",
+        "general_dataset_id",
+        "knowledge_api_key",
+        "reachable",
+        "expected_status",
+    ),
     [
         ("test", "", "general-test", "test-knowledge-key", True, 200),
         ("test", "", "general-test", "test-knowledge-key", False, 503),

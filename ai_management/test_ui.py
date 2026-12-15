@@ -1372,6 +1372,12 @@ def management_tab(default_user_id: str) -> None:
                 max_chars=4000,
                 key=f"admin_style_prompt_{style_code}",
             )
+            # The business input also carries 96 privacy characters and two newlines.
+            runtime_limit = {"business_answer": 3902, "moments": 2500}.get(style_code, 4000)
+            if len(style_prompt.strip()) > runtime_limit:
+                st.warning(
+                    f"会完整保存。受当前应用入口限制，生成时只会使用前 {runtime_limit} 个字符。"
+                )
             style_confirmed = st.checkbox(
                 f"我确认更新 {style_code}", key=f"admin_style_confirm_{style_code}"
             )

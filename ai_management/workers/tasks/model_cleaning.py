@@ -39,6 +39,9 @@ from knowledge_cleaner.dify import DifyKnowledgeClient
 from ...cache import cache
 from ...cleaning_leases import LeaseHandle, LeaseLost, WorkerLease, claim_owner, fence_model_task
 from ...cleaning_operations import (
+    MODEL_DISPATCH_ERRORS,
+    LegacyReconciliationRequired,
+    ModelDispatchBlocked,
     ModelPriceWindowError,
     acceptance_run_snapshot,
     adopt_dify_operation,
@@ -66,6 +69,7 @@ from ...model_cleaning import (
     build_prompt_messages,
     choose_call_mode,
     get_provider_batch_ids,
+    model_usage_pair,
     validate_consultation_response,
     validate_semantic_response,
 )
@@ -86,6 +90,8 @@ from ...schemas import CourseRecord, RouteRecord
 from ...services.bailian_cleanup import (
     clear_successful_bailian_file_tasks,
     ensure_bailian_cleanup_tasks,
+    pending_batch_receipts,
+    unresolved_batch_receipts,
 )
 from ...services.observability import exception_details, record_event, safe_exception_message
 from ..celery_app import celery_app
@@ -171,8 +177,15 @@ def _apply_source_markdown_fallback(
     status cannot be changed to a publishable state here.
     """
 
-    if document.error_code == "MODEL_PRICE_WINDOW_INVALID":
-        # This is an operator configuration issue, not a content review.
+    if document.error_code in MODEL_DISPATCH_ERRORS:
+        # No review artifact for an admission failure or an unresolved receipt.
+        document.__dict__.pop("_model_review_payload_for_artifact", None)
+        document.__dict__.pop("_model_review_request_for_artifact", None)
+        document.audit_json = {
+            k: v
+            for k, v in (document.audit_json or {}).items()
+            if k not in {"_model_review_payload", "_model_review_request"}
+        }
         return False
     if not source_markdown.strip() or not _model_requires_source_fallback(
         document,
@@ -267,6 +280,13 @@ def _review_artifact_filename(strategy_code: str, original_filename: str) -> str
     return f"{strategy_code}+{safe[:220]}.json"
 
 
+def _review_artifact_lock_key(path: Path) -> str:
+    return (
+        "ai:model-review-artifact:"
+        + hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()
+    )
+
+
 def _save_model_review_artifact(
     document: CleaningDocument,
     *,
@@ -330,7 +350,7 @@ def _save_model_review_artifact(
         },
         "validation_summary": audit.get("review_original_error") or {},
     }
-    lock_key = "ai:model-review-artifact:" + hashlib.sha256(str(target).encode("utf-8")).hexdigest()
+    lock_key = _review_artifact_lock_key(target)
     with cache.lock(lock_key, ttl=120) as acquired:
         if not acquired:
             raise RuntimeError("模型审核材料正在写入，请稍后重试")
@@ -393,6 +413,7 @@ def _document_statement(batch_id: str):
         .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)
         .where(
             CleaningFile.batch_id == batch_id,
+            CleaningFile.dedupe_released_at.is_(None),
             CleaningDocument.status.in_(("awaiting_model", "model_processing")),
         )
         .order_by(
@@ -425,6 +446,7 @@ def _iter_realtime_document_pages(
             .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)
             .where(
                 CleaningFile.batch_id == batch_id,
+                CleaningFile.dedupe_released_at.is_(None),
                 CleaningDocument.status.in_(("awaiting_model", "model_processing")),
                 CleaningDocument.id > last_id,
             )
@@ -475,22 +497,41 @@ def _operation_callback(operation, callback) -> None:
         callback_session.commit()
 
 
+def _apply_realtime_receipts(session, task, document, generation: int) -> None:
+    """Fence the exact calls consumed by one document in its projection transaction."""
+    markers = [
+        f"realtime:{task.id}:{document.id}:{generation + offset + attempt}"
+        for offset in (0, 10000, 20000, 30000, 50000, 60000, 80000)
+        for attempt in (0, 1)
+    ]
+    for op in session.scalars(
+        select(CleaningOperation).where(
+            CleaningOperation.batch_id == task.batch_id,
+            CleaningOperation.owner_type == "model_task",
+            CleaningOperation.owner_id == task.id,
+            CleaningOperation.kind == "bailian_realtime_call",
+            CleaningOperation.ordinal == document.sequence,
+            CleaningOperation.state == "succeeded",
+            CleaningOperation.business_applied_at.is_(None),
+            CleaningOperation.provider_marker.in_(markers),
+        )
+    ).all():
+        mark_business_applied(session, op)
+
+
 def _realtime_operation_success(operation, response) -> None:
-    payload, usage = response
-    usage_valid = (
-        isinstance(usage, dict)
-        and usage.get("usage_complete") is True
-        and isinstance(usage.get("input_tokens"), int)
-        and isinstance(usage.get("output_tokens"), int)
-        and usage["input_tokens"] >= 0
-        and usage["output_tokens"] >= 0
+    _, usage = response
+    pair = (
+        model_usage_pair(usage)
+        if isinstance(usage, dict) and usage.get("usage_complete") is True
+        else None
     )
 
     def apply(callback_session, current):
-        if usage_valid:
+        if pair is not None:
             actual_cost = conservative_cost(
-                input_tokens=usage["input_tokens"],
-                output_tokens=usage["output_tokens"],
+                input_tokens=pair[0],
+                output_tokens=pair[1],
                 input_rate=Decimal(str(current.input_price_per_million)),
                 output_rate=Decimal(str(current.output_price_per_million)),
             )
@@ -551,31 +592,106 @@ def _provider_operation_success(operation, value, resource_id: str | None = None
     )
 
 
-def _settle_batch_provider_operation(task_id: str, provider_batch_id: str, usage) -> None:
-    if not isinstance(usage, dict):
-        return
-    input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
-    output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
-    if not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
-        return
-    with SessionLocal() as callback_session:
-        operation = callback_session.scalar(
-            select(CleaningOperation).where(
-                CleaningOperation.owner_id == task_id,
+def _custom_ids_digest(ids: Iterable[str]) -> str:
+    return hashlib.sha256(json.dumps(sorted(ids), separators=(",", ":")).encode()).hexdigest()
+
+
+def _batch_receipt_for(
+    task, provider_batch_id: str, custom_ids: set[str]
+) -> CleaningOperation | None:
+    """Bind a complete response to one frozen shard, including the repair phase."""
+    if not custom_ids:
+        return None
+    session = object_session(task)
+    operations = list(
+        session.scalars(
+            select(CleaningOperation)
+            .where(
+                CleaningOperation.owner_type == "model_task",
+                CleaningOperation.owner_id == task.id,
+                CleaningOperation.batch_id == task.batch_id,
+                CleaningOperation.provider == "bailian",
                 CleaningOperation.kind == "bailian_batch_create",
                 CleaningOperation.provider_resource_id == provider_batch_id,
+                CleaningOperation.state == "succeeded",
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        if operation is None:
+    )
+    if len(operations) != 1:
+        return
+    operation = operations[0]
+    if operation.business_applied_at is not None:
+        return
+    # A manually verified absence can advance the ticket generation without
+    # changing its phase. Bind the original phase marker and the full digest.
+    marker = operation.provider_marker
+    suffix = operation.request_fingerprint[:32]
+    if marker == f"batch-create:{suffix}":
+        prefix = "batch_artifact"
+    elif marker == f"repair-create:{suffix}":
+        prefix = "repair_batch_artifact"
+    else:
+        return
+    counts = task.result_counts or {}
+    manifest = counts.get(prefix + "s")
+    count = counts.get(prefix + "_count")
+    if (
+        not isinstance(manifest, dict)
+        or counts.get(prefix + "s_complete") is not True
+        or type(count) is not int
+        or len(manifest) != count
+        or not 0 <= operation.ordinal < count
+    ):
+        return
+    shard = manifest.get(str(operation.ordinal))
+    if (
+        not isinstance(shard, dict)
+        or type(shard.get("ordinal")) is not int
+        or shard["ordinal"] != operation.ordinal
+        or shard.get("fingerprint") != operation.request_fingerprint
+        or type(shard.get("request_count")) is not int
+        or shard["request_count"] != len(custom_ids)
+        or shard.get("custom_ids_sha256") != _custom_ids_digest(custom_ids)
+    ):
+        return
+    status = counts.get("provider_terminal_batches", {}).get(provider_batch_id, {})
+    reported = status.get("request_counts")
+    if reported is not None:
+        if not isinstance(reported, dict):
             return
-        actual_cost = conservative_cost(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            input_rate=Decimal(str(operation.input_price_per_million)),
-            output_rate=Decimal(str(operation.output_price_per_million)),
-        )
-        settle_operation(callback_session, operation, actual_cost=actual_cost)
-        callback_session.commit()
+        for key in ("total", "completed", "failed"):
+            if key in reported and (
+                type(reported[key]) is not int or not 0 <= reported[key] <= len(custom_ids)
+            ):
+                return
+        if reported.get("total", len(custom_ids)) != len(custom_ids):
+            return
+        if (
+            "completed" in reported
+            and "failed" in reported
+            and reported["completed"] + reported["failed"] != len(custom_ids)
+        ):
+            return
+    return operation
+
+
+def _settle_batch_provider_operation(operation, provider_batch_id: str, usage) -> None:
+    """Only settle a verified operation, in the same transaction as its projection."""
+    pair = model_usage_pair(usage)
+    if not pair or operation is None or operation.provider_resource_id != provider_batch_id:
+        return
+    session = object_session(operation)
+    actual_cost = conservative_cost(
+        input_tokens=pair[0],
+        output_tokens=pair[1],
+        input_rate=Decimal(str(operation.input_price_per_million)),
+        output_rate=Decimal(str(operation.output_price_per_million)),
+    )
+    if settle_operation(session, operation, actual_cost=actual_cost):
+        if not mark_business_applied(session, operation):
+            raise RuntimeError("用量写入与业务回执未能一同提交")
 
 
 def _realtime_chat(
@@ -590,8 +706,11 @@ def _realtime_chat(
     ordinal: int = 0,
     messages_override: list[dict[str, str]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    token_cost = (_estimated_tokens(request) if messages_override is None
-                  else prompt_input_upper_bound(messages_override)) + 500
+    token_cost = (
+        _estimated_tokens(request)
+        if messages_override is None
+        else prompt_input_upper_bound(messages_override)
+    ) + 500
     while True:
         wait_seconds = model_rate_limiter.acquire(
             model=model,
@@ -600,8 +719,11 @@ def _realtime_chat(
         if wait_seconds <= 0:
             break
         time.sleep(min(60, wait_seconds))
-    messages = (messages_override if messages_override is not None
-                else build_prompt_messages(request, repair_hint=repair_hint))
+    messages = (
+        messages_override
+        if messages_override is not None
+        else build_prompt_messages(request, repair_hint=repair_hint)
+    )
     _assert_json_mode_messages(messages)
     if session is None or model_task is None:
         return client.chat_json(messages, model=model)
@@ -641,16 +763,24 @@ def _realtime_chat(
         output_token_ceiling=body["max_tokens"],
         **acceptance_run_snapshot(session, model_task.batch_id),
     )
+
+    def lost(exc):
+        _operation_response_lost(operation, exc)
+        # The durable operation stays unknown. Retrying this same operation
+        # or asking a reviewer to approve the input cannot recover its receipt.
+        if isinstance(exc, ModelNoResponseError):
+            raise ModelDispatchBlocked("模型请求结果未知，须先核对操作记录") from exc
+
     response = send_admitted_operation(
         session,
         operation,
         daily_limit=Decimal(str(settings.cleaning_daily_budget_yuan)),
         sender=lambda: client.chat_json(messages, model=model),
         on_success=lambda value: _realtime_operation_success(operation, value),
-        on_error=lambda exc: _operation_response_lost(operation, exc),
+        on_error=lost,
     )
     if response is None:
-        raise ModelNoResponseError("模型操作已由其他 worker 占用，禁止重复发送")
+        raise ModelDispatchBlocked("模型操作已由其他 worker 占用，禁止重复发送")
     return response
 
 
@@ -673,8 +803,7 @@ def _clone_evidence_rows(rows: Any) -> list[dict[str, Any]] | None:
                 "number": row["number"],
                 "status": row.get("status"),
                 "evidence": [
-                    {"span_id": item["span_id"], "quote": item["quote"]}
-                    for item in row["evidence"]
+                    {"span_id": item["span_id"], "quote": item["quote"]} for item in row["evidence"]
                 ],
             }
             if "field_support" in row:
@@ -699,25 +828,26 @@ def _clone_evidence_rows(rows: Any) -> list[dict[str, Any]] | None:
     return cloned
 
 
-def _trim_payload_advice_spans(
-    payload: dict[str, Any], dropped_spans: set[str]
-) -> dict[str, Any]:
+def _trim_payload_advice_spans(payload: dict[str, Any], dropped_spans: set[str]) -> dict[str, Any]:
     if not dropped_spans or not isinstance(payload.get("cases"), list):
         return payload
     trimmed_cases = []
     for case in payload["cases"]:
         if isinstance(case, dict) and isinstance(case.get("evidence_refs"), list):
-            trimmed_cases.append({
-                **case,
-                "evidence_refs": [
-                    ref for ref in case["evidence_refs"]
-                    if not (
-                        isinstance(ref, dict)
-                        and ref.get("kind") == "advice"
-                        and ref.get("span_id") in dropped_spans
-                    )
-                ],
-            })
+            trimmed_cases.append(
+                {
+                    **case,
+                    "evidence_refs": [
+                        ref
+                        for ref in case["evidence_refs"]
+                        if not (
+                            isinstance(ref, dict)
+                            and ref.get("kind") == "advice"
+                            and ref.get("span_id") in dropped_spans
+                        )
+                    ],
+                }
+            )
         else:
             trimmed_cases.append(case)
     return {**payload, "cases": trimmed_cases}
@@ -744,23 +874,27 @@ def _backfill_uncovered_consultation_answers(
     uncovered = uncovered_answer_spans(request.blocks, verified)
     owners = {}
     if sections:
-        owners = {k: i for i,part in enumerate(sections,1) for k in part.sources}
+        owners = {k: i for i, part in enumerate(sections, 1) for k in part.sources}
         # Recompute on the actual answer interval. Inventory and the header
         # joined to it by the PDF reader are outside the reviewed quotation.
         answered = {
-            (bid, ev.quote) for case in verified.cases for ev in case.evidence
-            if ev.kind == "advice" for bid in ev.source_block_ids
+            (bid, ev.quote)
+            for case in verified.cases
+            for ev in case.evidence
+            if ev.kind == "advice"
+            for bid in ev.source_block_ids
         }
         uncovered = [
-            sid for part in sections for sid, text in part.sources.items()
+            sid
+            for part in sections
+            for sid, text in part.sources.items()
             if (sid.split(":")[0], text) not in answered
-            and not text.endswith(("？", "?")) and len(text) >= 4
+            and not text.endswith(("？", "?"))
+            and len(text) >= 4
         ]
     if not uncovered:
         return verified.model_dump(mode="json")
-    all_spans = {
-        key: text for key, (_, text) in consultation_source_spans(request.blocks).items()
-    }
+    all_spans = {key: text for key, (_, text) in consultation_source_spans(request.blocks).items()}
     if sections:
         for part in sections:
             all_spans.update(part.sources)
@@ -770,8 +904,11 @@ def _backfill_uncovered_consultation_answers(
     for sid in candidates:
         pos = keys.index(sid)
         context[sid] = {
-            "nearby": {k: all_spans[k] for k in keys[max(0,pos-2):pos+3]
-                       if not owners or owners.get(k)==owners[sid]},
+            "nearby": {
+                k: all_spans[k]
+                for k in keys[max(0, pos - 2) : pos + 3]
+                if not owners or owners.get(k) == owners[sid]
+            },
             "section_number": owners.get(sid),
         }
     overflow = list(uncovered[24:])
@@ -780,15 +917,18 @@ def _backfill_uncovered_consultation_answers(
         for i, case in enumerate(verified.cases, start=1)
     ]
     backfill_messages = [
-        {"role": "system", "content": (
-            '你是咨询会议遗漏回答核查员。核对 uncovered 中每条原文是否确实直接回答了 questions 中的某个核心问题。'
-            '判断、诊断、解释、做法、策略或下一步行动均算回答；纯鼓劲/鼓励语、背景现状、已有产品盘点或纯标题不算回答。'
-            '结合context相邻片段、已有回答和所属章节核对，示例与细则归入同一主题。'
-            '返回唯一最直接的number和仅属于遗漏部分的连续原文quote，不要重复existing；'
-            '确认非回答时返回{"reason":"background|heading|encouragement|question|unrelated"}，不确定填null。'
-            '严禁编造或重复归给多题。只输出 JSON 对象：'
-            '{"decisions":{"原文编号":{"number":1,"quote":"连续原文"}或null}}。每个传入编号恰好一次。'
-        )},
+        {
+            "role": "system",
+            "content": (
+                "你是咨询会议遗漏回答核查员。核对 uncovered 中每条原文是否确实直接回答了 questions 中的某个核心问题。"
+                "判断、诊断、解释、做法、策略或下一步行动均算回答；纯鼓劲/鼓励语、背景现状、已有产品盘点或纯标题不算回答。"
+                "结合context相邻片段、已有回答和所属章节核对，示例与细则归入同一主题。"
+                "返回唯一最直接的number和仅属于遗漏部分的连续原文quote，不要重复existing；"
+                '确认非回答时返回{"reason":"background|heading|encouragement|question|unrelated"}，不确定填null。'
+                "严禁编造或重复归给多题。只输出 JSON 对象："
+                '{"decisions":{"原文编号":{"number":1,"quote":"连续原文"}或null}}。每个传入编号恰好一次。'
+            ),
+        },
         {
             "role": "user",
             "content": json.dumps(
@@ -800,8 +940,13 @@ def _backfill_uncovered_consultation_answers(
     ]
     try:
         adjudicated, bf_usage = _realtime_chat(
-            client, request, model=task.model, session=session, model_task=task,
-            generation=80000 + generation, ordinal=ordinal,
+            client,
+            request,
+            model=task.model,
+            session=session,
+            model_task=task,
+            generation=80000 + generation,
+            ordinal=ordinal,
             messages_override=backfill_messages,
         )
         for key, count in bf_usage.items():
@@ -817,8 +962,11 @@ def _backfill_uncovered_consultation_answers(
                 unresolved.append(sid)
                 continue
             decision = decisions[sid]
-            if isinstance(decision,dict) and set(decision)=={"reason"} and decision["reason"] in (
-                "background","heading","encouragement","question","unrelated"
+            if (
+                isinstance(decision, dict)
+                and set(decision) == {"reason"}
+                and decision["reason"]
+                in ("background", "heading", "encouragement", "question", "unrelated")
             ):
                 adjudicated_null.add(sid)
                 continue
@@ -839,34 +987,39 @@ def _backfill_uncovered_consultation_answers(
             ):
                 unresolved.append(sid)
                 continue
-            if owners and owners.get(sid)!=target_num:
+            if owners and owners.get(sid) != target_num:
                 raise ConsultationAnswerCheckError("咨询回答归属冲突")
             block_id = sid.split(":", 1)[0]
             target_case = payload_dict["cases"][target_num - 1]
             existing_advice = [
-                ev for ev in target_case.get("evidence") or []
+                ev
+                for ev in target_case.get("evidence") or []
                 if isinstance(ev, dict) and ev.get("kind") == "advice"
             ]
             if len(existing_advice) >= 24:
                 unresolved.append(sid)
                 continue
             candidate_payload = json.loads(json.dumps(payload_dict))
-            candidate_payload["cases"][target_num - 1]["evidence"].append({
-                "kind": "advice",
-                "quote": exact,
-                "source_block_ids": [block_id],
-            })
+            candidate_payload["cases"][target_num - 1]["evidence"].append(
+                {
+                    "kind": "advice",
+                    "quote": exact,
+                    "source_block_ids": [block_id],
+                }
+            )
             try:
                 revalidated = validate_consultation_rag_response(
-                    candidate_payload, source_blocks=request.blocks,
+                    candidate_payload,
+                    source_blocks=request.blocks,
                 )
                 payload_dict = revalidated.model_dump(mode="json")
             except ValueError as exc:
-                if any(k in str(exc) for k in ("归给多个","另一个","否定","出处与原文不符")):
+                if any(k in str(exc) for k in ("归给多个", "另一个", "否定", "出处与原文不符")):
                     raise ConsultationAnswerCheckError("咨询回答归属冲突") from exc
                 unresolved.append(sid)
         still_uncovered = [
-            sid for sid in uncovered_answer_spans(request.blocks, payload_dict)
+            sid
+            for sid in uncovered_answer_spans(request.blocks, payload_dict)
             if sid not in adjudicated_null and (not sections or sid in candidates)
         ]
         for sid in unresolved:
@@ -875,7 +1028,13 @@ def _backfill_uncovered_consultation_answers(
         if still_uncovered and coverage_warnings is not None:
             coverage_warnings.extend(still_uncovered)
         return payload_dict
-    except (LeaseLost, ModelPriceWindowError, ConsultationAnswerCheckError):
+    except (
+        LeaseLost,
+        ModelPriceWindowError,
+        ModelDispatchBlocked,
+        LegacyReconciliationRequired,
+        ConsultationAnswerCheckError,
+    ):
         raise
     except Exception:
         if coverage_warnings is not None:
@@ -895,32 +1054,54 @@ def _check_live_consultation_answers(
     item_usage: dict[str, int],
     coverage_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
-    if (request.strategy_code != "personal_business_consultation"
-            or str(payload.get("schema_version") or "") != "consultation-rag-v1"):
+    if (
+        request.strategy_code != "personal_business_consultation"
+        or str(payload.get("schema_version") or "") != "consultation-rag-v1"
+    ):
         return payload
     from knowledge_cleaner.consultation_outline import assemble, make_outline, review_messages
 
     sections = make_outline(request.blocks)
     if sections:
         checked, usage = _realtime_chat(
-            client,request,model=task.model,session=session,model_task=task,
-            generation=10000+generation,ordinal=ordinal,messages_override=review_messages(sections),
+            client,
+            request,
+            model=task.model,
+            session=session,
+            model_task=task,
+            generation=10000 + generation,
+            ordinal=ordinal,
+            messages_override=review_messages(sections),
         )
-        for key,count in usage.items():
-            item_usage[key]=int(item_usage.get(key) or 0)+count
-        verified=assemble(sections,payload,checked,request.blocks)
+        for key, count in usage.items():
+            item_usage[key] = int(item_usage.get(key) or 0) + count
+        verified = assemble(sections, payload, checked, request.blocks)
         return _backfill_uncovered_consultation_answers(
-            verified, request, client=client, task=task, session=session,
-            ordinal=ordinal,generation=generation,item_usage=item_usage,
-            coverage_warnings=coverage_warnings,sections=sections,
+            verified,
+            request,
+            client=client,
+            task=task,
+            session=session,
+            ordinal=ordinal,
+            generation=generation,
+            item_usage=item_usage,
+            coverage_warnings=coverage_warnings,
+            sections=sections,
         )
     if consultation_answers_are_explicitly_bound(payload, request.blocks):
         verified_fast = validate_consultation_rag_response(
-            payload, source_blocks=request.blocks,
+            payload,
+            source_blocks=request.blocks,
         )
         return _backfill_uncovered_consultation_answers(
-            verified_fast, request, client=client, task=task, session=session,
-            ordinal=ordinal, generation=generation, item_usage=item_usage,
+            verified_fast,
+            request,
+            client=client,
+            task=task,
+            session=session,
+            ordinal=ordinal,
+            generation=generation,
+            item_usage=item_usage,
             coverage_warnings=coverage_warnings,
         )
     validate_consultation_answer_check_input(payload, request.blocks)
@@ -934,8 +1115,14 @@ def _check_live_consultation_answers(
         # Separate generation range: the evidence check cannot consume an
         # extraction retry's idempotency marker.
         checked, usage = _realtime_chat(
-            client, request, model=task.model, session=session, model_task=task,
-            generation=10000 + generation, ordinal=ordinal, messages_override=messages,
+            client,
+            request,
+            model=task.model,
+            session=session,
+            model_task=task,
+            generation=10000 + generation,
+            ordinal=ordinal,
+            messages_override=messages,
         )
         for key, count in usage.items():
             item_usage[key] = int(item_usage.get(key) or 0) + count
@@ -945,8 +1132,7 @@ def _check_live_consultation_answers(
         rows = checked.get("answers")
         rows = [] if rows is None else rows
         if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or type(row.get("number")) is not int
-            for row in rows
+            not isinstance(row, dict) or type(row.get("number")) is not int for row in rows
         ):
             raise ConsultationAnswerCheckError("咨询回答复核缺少问题结果")
         answered_ids = {row["number"] for row in rows}
@@ -961,22 +1147,39 @@ def _check_live_consultation_answers(
                 "required_question_numbers": sorted(missing_ids),
             }
             repair_messages = [
-                {"role": "system", "content": system + (
-                    "严格按 required_question_numbers 的编号逐一填写，每个编号必须有一行。"
-                    "只处理本轮列出的缺项，不确定要明确填写 uncertain，而不是省略。"
-                )},
-                {"role": "user", "content": json.dumps(missing_data, ensure_ascii=False, sort_keys=True)},
+                {
+                    "role": "system",
+                    "content": system
+                    + (
+                        "严格按 required_question_numbers 的编号逐一填写，每个编号必须有一行。"
+                        "只处理本轮列出的缺项，不确定要明确填写 uncertain，而不是省略。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(missing_data, ensure_ascii=False, sort_keys=True),
+                },
             ]
             additional, fix_usage = _realtime_chat(
-                client, request, model=task.model, session=session, model_task=task,
-                generation=20000 + generation, ordinal=ordinal, messages_override=repair_messages,
+                client,
+                request,
+                model=task.model,
+                session=session,
+                model_task=task,
+                generation=20000 + generation,
+                ordinal=ordinal,
+                messages_override=repair_messages,
             )
             for key, count in fix_usage.items():
                 item_usage[key] = int(item_usage.get(key) or 0) + count
             fixed_rows = additional.get("answers")
             if (
-                not isinstance(fixed_rows, list) or len(fixed_rows) != len(missing_ids)
-                or any(not isinstance(row, dict) or type(row.get("number")) is not int for row in fixed_rows)
+                not isinstance(fixed_rows, list)
+                or len(fixed_rows) != len(missing_ids)
+                or any(
+                    not isinstance(row, dict) or type(row.get("number")) is not int
+                    for row in fixed_rows
+                )
                 or {row["number"] for row in fixed_rows} != missing_ids
             ):
                 raise ConsultationAnswerCheckError("咨询回答复核缺少问题结果")
@@ -992,12 +1195,21 @@ def _check_live_consultation_answers(
         # Stage 1: targeted verbatim quote repair (generation 30000 + g)
         try:
             verified = apply_consultation_answer_check(
-                working_payload, working_check, request.blocks,
-                require_exact_quotes=True, enforce_field_grounding=True,
+                working_payload,
+                working_check,
+                request.blocks,
+                require_exact_quotes=True,
+                enforce_field_grounding=True,
             )
             return _backfill_uncovered_consultation_answers(
-                verified, request, client=client, task=task, session=session,
-                ordinal=ordinal, generation=generation, item_usage=item_usage,
+                verified,
+                request,
+                client=client,
+                task=task,
+                session=session,
+                ordinal=ordinal,
+                generation=generation,
+                item_usage=item_usage,
                 coverage_warnings=coverage_warnings,
             )
         except ConsultationAnswerCheckError as original_error:
@@ -1042,15 +1254,18 @@ def _check_live_consultation_answers(
                     if len(corrections) > 8:
                         raise original_error
                     correction_messages = [
-                        {"role": "system", "content": (
-                            '只修复当前列出的原文引用。每个编号只能从自己的 source 原封不动复制连续的一整段原话'
-                            '（连同中间的括号、举例、标点一并完整保留，严禁跳过括号或删减中间字词；'
-                            '拿不准起止就直接原样复制整句 source）。保留条件、否定和频次。'
-                            '不改问题编号，不换原文来源，不改写，不拼接。'
-                            '如果 source 没直接回答该问题，填 null。'
-                            '只输出 JSON 对象：{"quotes":{"编号":"连续原文"}}。'
-                            '只回答传入编号，每个恰好一次。'
-                        )},
+                        {
+                            "role": "system",
+                            "content": (
+                                "只修复当前列出的原文引用。每个编号只能从自己的 source 原封不动复制连续的一整段原话"
+                                "（连同中间的括号、举例、标点一并完整保留，严禁跳过括号或删减中间字词；"
+                                "拿不准起止就直接原样复制整句 source）。保留条件、否定和频次。"
+                                "不改问题编号，不换原文来源，不改写，不拼接。"
+                                "如果 source 没直接回答该问题，填 null。"
+                                '只输出 JSON 对象：{"quotes":{"编号":"连续原文"}}。'
+                                "只回答传入编号，每个恰好一次。"
+                            ),
+                        },
                         {
                             "role": "user",
                             "content": json.dumps(
@@ -1059,8 +1274,13 @@ def _check_live_consultation_answers(
                         },
                     ]
                     repaired, repair_usage = _realtime_chat(
-                        client, request, model=task.model, session=session, model_task=task,
-                        generation=30000 + generation, ordinal=ordinal,
+                        client,
+                        request,
+                        model=task.model,
+                        session=session,
+                        model_task=task,
+                        generation=30000 + generation,
+                        ordinal=ordinal,
                         messages_override=correction_messages,
                     )
                     for key, count in repair_usage.items():
@@ -1112,12 +1332,21 @@ def _check_live_consultation_answers(
         # Stage 2: single-owner disambiguation on overlapping span claims (generation 50000 + g)
         try:
             verified = apply_consultation_answer_check(
-                working_payload, working_check, request.blocks,
-                require_exact_quotes=True, enforce_field_grounding=True,
+                working_payload,
+                working_check,
+                request.blocks,
+                require_exact_quotes=True,
+                enforce_field_grounding=True,
             )
             return _backfill_uncovered_consultation_answers(
-                verified, request, client=client, task=task, session=session,
-                ordinal=ordinal, generation=generation, item_usage=item_usage,
+                verified,
+                request,
+                client=client,
+                task=task,
+                session=session,
+                ordinal=ordinal,
+                generation=generation,
+                item_usage=item_usage,
                 coverage_warnings=coverage_warnings,
             )
         except ConsultationAnswerCheckError as scope_error:
@@ -1144,7 +1373,7 @@ def _check_live_consultation_answers(
                     overlapped_nums = {
                         num
                         for idx, a in enumerate(claims)
-                        for b in claims[idx + 1:]
+                        for b in claims[idx + 1 :]
                         if a[0] != b[0] and not (a[2] <= b[1] or b[2] <= a[1])
                         for num in (a[0], b[0])
                     }
@@ -1154,22 +1383,27 @@ def _check_live_consultation_answers(
                         for num, _s, _e, qt in claims:
                             if num in overlapped_nums and num not in seen_n:
                                 seen_n.add(num)
-                                cands.append({
-                                    "number": num,
-                                    "question": question_by_number[num],
-                                    "quote": qt,
-                                })
+                                cands.append(
+                                    {
+                                        "number": num,
+                                        "question": question_by_number[num],
+                                        "quote": qt,
+                                    }
+                                )
                         conflicts[sid] = {"source": all_spans[sid], "candidates": cands}
                 if not conflicts or len(conflicts) > 8:
                     raise scope_error
                 owner_messages = [
-                    {"role": "system", "content": (
-                        '你是咨询会议归属裁决员。同一段原文回答最多只能归给最直接回应的唯一一个问题。'
-                        '对每个冲突编号，从 candidates 中选出该 source 最直接回答的唯一一个 number；'
-                        '如果确实无法判断唯一归属，填 null。'
-                        '只输出 JSON 对象：{"owners":{"原文编号":问题编号或null}}。'
-                        '只回答传入编号，每个恰好一次。'
-                    )},
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是咨询会议归属裁决员。同一段原文回答最多只能归给最直接回应的唯一一个问题。"
+                            "对每个冲突编号，从 candidates 中选出该 source 最直接回答的唯一一个 number；"
+                            "如果确实无法判断唯一归属，填 null。"
+                            '只输出 JSON 对象：{"owners":{"原文编号":问题编号或null}}。'
+                            "只回答传入编号，每个恰好一次。"
+                        ),
+                    },
                     {
                         "role": "user",
                         "content": json.dumps(
@@ -1178,8 +1412,13 @@ def _check_live_consultation_answers(
                     },
                 ]
                 resolved, owner_usage = _realtime_chat(
-                    client, request, model=task.model, session=session, model_task=task,
-                    generation=50000 + generation, ordinal=ordinal,
+                    client,
+                    request,
+                    model=task.model,
+                    session=session,
+                    model_task=task,
+                    generation=50000 + generation,
+                    ordinal=ordinal,
                     messages_override=owner_messages,
                 )
                 for key, count in owner_usage.items():
@@ -1196,7 +1435,8 @@ def _check_live_consultation_answers(
                 for row_copy in fixed_rows:
                     num = row_copy["number"]
                     row_copy["evidence"] = [
-                        pair for pair in row_copy["evidence"]
+                        pair
+                        for pair in row_copy["evidence"]
                         if num not in losers_by_span.get(pair["span_id"], set())
                     ]
                     if not row_copy["evidence"] and row_copy.get("status") == "answered":
@@ -1206,12 +1446,21 @@ def _check_live_consultation_answers(
         # Stage 3: targeted verification of unaccounted first-pass advice refs (generation 60000 + g)
         try:
             verified = apply_consultation_answer_check(
-                working_payload, working_check, request.blocks,
-                require_exact_quotes=True, enforce_field_grounding=True,
+                working_payload,
+                working_check,
+                request.blocks,
+                require_exact_quotes=True,
+                enforce_field_grounding=True,
             )
             return _backfill_uncovered_consultation_answers(
-                verified, request, client=client, task=task, session=session,
-                ordinal=ordinal, generation=generation, item_usage=item_usage,
+                verified,
+                request,
+                client=client,
+                task=task,
+                session=session,
+                ordinal=ordinal,
+                generation=generation,
+                item_usage=item_usage,
                 coverage_warnings=coverage_warnings,
             )
         except ConsultationAnswerCheckError as unconfirmed_error:
@@ -1239,14 +1488,17 @@ def _check_live_consultation_answers(
             if not unaccounted or len(unaccounted) > 8:
                 raise unconfirmed_error
             verify_messages = [
-                {"role": "system", "content": (
-                    '你是咨询会议原文复核员。核对以下 unaccounted 中的每条原文是否确实直接回答了 questions 中的某个问题。'
-                    '解释、判断、原因、做法或下一步行动都算回答；背景、现状、目标、提问或已发生事实不算回答。'
-                    '若直接回答了某题，返回唯一最直接的 number 和该原文内的连续原文 quote；'
-                    '若未直接回答任何一题，填 null。'
-                    '只输出 JSON 对象：{"decisions":{"原文编号":{"number":1,"quote":"连续原文"}或null}}。'
-                    '每个传入编号恰好一次。'
-                )},
+                {
+                    "role": "system",
+                    "content": (
+                        "你是咨询会议原文复核员。核对以下 unaccounted 中的每条原文是否确实直接回答了 questions 中的某个问题。"
+                        "解释、判断、原因、做法或下一步行动都算回答；背景、现状、目标、提问或已发生事实不算回答。"
+                        "若直接回答了某题，返回唯一最直接的 number 和该原文内的连续原文 quote；"
+                        "若未直接回答任何一题，填 null。"
+                        '只输出 JSON 对象：{"decisions":{"原文编号":{"number":1,"quote":"连续原文"}或null}}。'
+                        "每个传入编号恰好一次。"
+                    ),
+                },
                 {
                     "role": "user",
                     "content": json.dumps(
@@ -1263,8 +1515,13 @@ def _check_live_consultation_answers(
                 },
             ]
             adjudicated, adj_usage = _realtime_chat(
-                client, request, model=task.model, session=session, model_task=task,
-                generation=60000 + generation, ordinal=ordinal,
+                client,
+                request,
+                model=task.model,
+                session=session,
+                model_task=task,
+                generation=60000 + generation,
+                ordinal=ordinal,
                 messages_override=verify_messages,
             )
             for key, count in adj_usage.items():
@@ -1294,15 +1551,24 @@ def _check_live_consultation_answers(
                 target_row["evidence"].append({"span_id": sid, "quote": exact})
             working_payload = _trim_payload_advice_spans(working_payload, rejected_spans)
             verified = apply_consultation_answer_check(
-                working_payload, {"answers": fixed_rows}, request.blocks,
-                require_exact_quotes=True, enforce_field_grounding=True,
+                working_payload,
+                {"answers": fixed_rows},
+                request.blocks,
+                require_exact_quotes=True,
+                enforce_field_grounding=True,
             )
             return _backfill_uncovered_consultation_answers(
-                verified, request, client=client, task=task, session=session,
-                ordinal=ordinal, generation=generation, item_usage=item_usage,
+                verified,
+                request,
+                client=client,
+                task=task,
+                session=session,
+                ordinal=ordinal,
+                generation=generation,
+                item_usage=item_usage,
                 coverage_warnings=coverage_warnings,
             )
-    except (LeaseLost, ModelPriceWindowError):
+    except (LeaseLost, ModelPriceWindowError, ModelDispatchBlocked, LegacyReconciliationRequired):
         raise
     except Exception as exc:
         # The retry budget for this check is one invocation. Existing callers
@@ -1328,9 +1594,7 @@ def _check_live_consultation_answers(
         raise error from exc
 
 
-def _record_consultation_coverage_warnings(
-    document: CleaningDocument, warnings: list[str]
-) -> None:
+def _record_consultation_coverage_warnings(document: CleaningDocument, warnings: list[str]) -> None:
     audit = dict(document.audit_json or {})
     if warnings:
         audit["consultation_coverage_warnings"] = list(dict.fromkeys(warnings))
@@ -1339,24 +1603,33 @@ def _record_consultation_coverage_warnings(
     document.audit_json = audit
 
 
-def _batch_artifact_bounds(path: Path) -> tuple[str, int, int, int]:
-    """Return artifact fingerprint, request count and exact canonical ceilings."""
-
+def _batch_artifact(path: Path, ordinal: int) -> dict[str, Any]:
+    """Hash bytes and the unordered response identity set, without storing raw IDs."""
     digest = hashlib.sha256()
     input_ceiling = 0
     output_ceiling = 0
-    request_count = 0
-    for raw_line in path.read_bytes().splitlines(keepends=True):
-        digest.update(raw_line)
-        if not raw_line.strip():
-            continue
-        item = json.loads(raw_line)
-        body = item.get("body") or {}
-        messages = body.get("messages") or []
-        input_ceiling += prompt_input_upper_bound(messages)
-        output_ceiling += int(body.get("max_tokens") or 12000)
-        request_count += 1
-    return digest.hexdigest(), request_count, input_ceiling, output_ceiling
+    ids: set[str] = set()
+    with path.open("rb") as lines:
+        for raw_line in lines:
+            digest.update(raw_line)
+            if not raw_line.strip():
+                continue
+            item = json.loads(raw_line)
+            key = item.get("custom_id")
+            if not isinstance(key, str) or not key or key in ids:
+                raise ValueError("Batch 分片的请求标识缺失或重复")
+            ids.add(key)
+            body = item.get("body") or {}
+            input_ceiling += prompt_input_upper_bound(body.get("messages") or [])
+            output_ceiling += int(body.get("max_tokens") or 12000)
+    return {
+        "ordinal": ordinal,
+        "fingerprint": digest.hexdigest(),
+        "request_count": len(ids),
+        "custom_ids_sha256": _custom_ids_digest(ids),
+        "input_token_ceiling": input_ceiling,
+        "output_token_ceiling": output_ceiling,
+    }
 
 
 def _send_provider_operation(
@@ -1454,9 +1727,22 @@ def _model_contract_error_message(exc: Exception) -> str:
     return f"模型契约校验失败（脱敏）: code={type(exc).__name__}"
 
 
-def _post_evidence_retry_hint(exc: Exception) -> str:
+def _post_evidence_retry_hint(exc: Exception, strategy_code: str = "") -> str:
     if isinstance(exc, ValueError):
         message = str(exc)
+        if strategy_code == "xiaobot_post" and (
+            message.startswith("来源分类区间")
+            or (message.startswith("knowledge_unit引用未知来源块") and ".." in message)
+        ):
+            return (
+                "按输入编号核对分类区间的两端，确保每个来源块恰好分类一次。"
+                "source_block_ids 必须逐个列出具体证据编号，禁止使用区间。"
+            )
+        if "knowledge_unit只能引用keep来源块" in message:
+            return (
+                "逐一核对每个知识单元的 source_block_ids，只能引用 keep_block_ids 中有原文依据的编号，"
+                "不得引用 drop_block_ids。删除缺乏依据的表述，不得为保留结论改动来源分类。"
+            )
         if "knowledge_unit包含来源未支持的数字或日期" in message:
             return "删除引用来源块无法支持的数字或日期；不要用新的数字替代。"
         if "keep_block_ids 与 drop_block_ids 必须完整覆盖来源块" in message:
@@ -1485,18 +1771,18 @@ def _model_contract_retry_hint(exc: Exception) -> str:
         and entry["path"].endswith(".relevant_background")
         for entry in entries
     ):
-        return (
-            "先从输入来源块逐字选出能证明本案例已发生事实的背景原文，填入 kind=background 的证据并引用相应块；再据此填写 relevant_background。建议、计划和预期不能充当背景。若原文没有本案例的事实背景和问题证据，就不要输出该案例；不得捏造或借用其他案例的背景，并重新核对所有引文。"
-        )
+        return "先从输入来源块逐字选出能证明本案例已发生事实的背景原文，填入 kind=background 的证据并引用相应块；再据此填写 relevant_background。建议、计划和预期不能充当背景。若原文没有本案例的事实背景和问题证据，就不要输出该案例；不得捏造或借用其他案例的背景，并重新核对所有引文。"
     if "缺少background或problem证据" in message:
         return (
             '检查每个 case 的 evidence_refs：每个 case 必须至少包含一条 {"kind":"problem","span_id":"..."} '
-            '指向定位该核心问题的 source_spans 编号；若 relevant_background 非空，还必须包含 '
+            "指向定位该核心问题的 source_spans 编号；若 relevant_background 非空，还必须包含 "
             '{"kind":"background","span_id":"..."}（无可靠背景则将 relevant_background 设为空数组 []）。'
-            '若某个 case 在原文找不到独立的 problem 编号，将其合并回对应主案例，不要保留缺少 problem 证据的案例。'
+            "若某个 case 在原文找不到独立的 problem 编号，将其合并回对应主案例，不要保留缺少 problem 证据的案例。"
         )
-    if "原文编号" in message or "建议编号" in message or any(
-        label in message for label in ("建议出处", "建议缺少对应", "清洗结果无建议引用")
+    if (
+        "原文编号" in message
+        or "建议编号" in message
+        or any(label in message for label in ("建议出处", "建议缺少对应", "清洗结果无建议引用"))
     ):
         return (
             "仅修复有问题的证据编号：从 source_spans 选原文，放入 evidence_refs，附 kind 和 span_id；"
@@ -1875,10 +2161,7 @@ def maybe_plan_model_task(batch_id: str) -> str | None:
                     session,
                     batch_id,
                     reason_code="MODEL_DAILY_BUDGET_EXCEEDED",
-                    reason_message=(
-                        "本批次模型预估费用超过当日预算，已停止模型调用并尝试使用"
-                        "清洗源 Markdown 继续入库"
-                    ),
+                    reason_message="本批次预估费用超过当日预算，未发起模型调用，未发布未经清洗的内容",
                 )
             )
             if not fallback_applied and batch.strategy_code == "course_route_catalog":
@@ -2215,6 +2498,7 @@ def _apply_model_payload(
             payload,
             available_block_ids=available,
             source_blocks=request.blocks,
+            correction=bool(repair_hint and repair_hint.strip()),
         )
         audit["model_result"] = result.model_dump(mode="json")
         policy = (document.metadata_json or {}).get("_cleaning_review_policy") or {}
@@ -2838,12 +3122,29 @@ def _mark_contract_failure(
     auto_fail: bool = False,
     review_on_final: bool = False,
 ) -> None:
+    if isinstance(exc, (ModelDispatchBlocked, LegacyReconciliationRequired)):
+        document.status = "failed"
+        document.stage = "failed"
+        document.error_code = (
+            exc.code
+            if isinstance(exc, ModelDispatchBlocked)
+            else "MODEL_RETRY_RECONCILIATION_REQUIRED"
+        )
+        document.error_message = (
+            "清洗预算不足，未发送本次模型请求"
+            if document.error_code == "MODEL_BUDGET_EXCEEDED"
+            else "存在未确认的模型操作，已停止发送，请先核对操作记录"
+        )
+        document.retryable = False
+        return
     if isinstance(exc, ModelPriceWindowError):
         document.status = "failed"
         document.stage = "failed"
         document.error_code = "MODEL_PRICE_WINDOW_INVALID"
-        document.error_message = "清洗服务价格配置不在有效期；模型请求未发送。更新配置后可重试"
-        document.retryable = True
+        document.error_message = (
+            "清洗服务价格配置缺失、无效或过期，本次请求未发送。更新配置后需重新清洗"
+        )
+        document.retryable = False
         return
     error_code = (
         "MODEL_NO_RESPONSE" if isinstance(exc, ModelNoResponseError) else "MODEL_CONTRACT_INVALID"
@@ -2897,7 +3198,9 @@ def _plan_post_publication_unlocked(session, batch_id: str) -> list[str]:
             # same file.  Serialize per-file planning so shard indexes and
             # the unique content constraint are evaluated against a stable
             # snapshot instead of racing each other.
-            select(CleaningFile).where(CleaningFile.batch_id == batch_id).with_for_update()
+            select(CleaningFile)
+            .where(CleaningFile.batch_id == batch_id, CleaningFile.dedupe_released_at.is_(None))
+            .with_for_update()
         )
     )
     for file_row in files:
@@ -2957,6 +3260,7 @@ def _plan_post_publication_unlocked(session, batch_id: str) -> list[str]:
             _existing_shard_publication_digest(item)
             for item in existing
             if item.content_sha256
+            and item.remote_deleted_at is None
             and item.status in {"succeeded", "shard_pending", "shard_indexing"}
         }
         global_shards = list(
@@ -2968,6 +3272,8 @@ def _plan_post_publication_unlocked(session, batch_id: str) -> list[str]:
                     CleaningBatch.knowledge_base_code == batch.knowledge_base_code,
                     CleaningBatch.strategy_code == batch.strategy_code,
                     CleaningBatch.spec_revision == batch.spec_revision,
+                    CleaningFile.dedupe_released_at.is_(None),
+                    DifyPublicationShard.remote_deleted_at.is_(None),
                     DifyPublicationShard.status.in_(
                         ("succeeded", "shard_pending", "shard_indexing")
                     ),
@@ -3142,7 +3448,11 @@ def _fallback_failed_model_documents(
         document.stage = "failed"
         document.error_code = reason_code
         document.error_message = reason_message
-        document.retryable = True
+        document.retryable = reason_code not in MODEL_DISPATCH_ERRORS
+        touched_files.add(str(document.file_id))
+        if not document.retryable:
+            # A budget or accounting block has no content decision to review.
+            continue
         if source_markdown.strip() and source_markdown_fallback_enabled(
             batch.strategy_code, document.metadata_json or {}
         ):
@@ -3161,7 +3471,6 @@ def _fallback_failed_model_documents(
                 if source_markdown.strip()
                 else "模型处理失败且没有可入库的清洗源 Markdown"
             )
-        touched_files.add(str(document.file_id))
     for file_id in touched_files:
         _refresh_file_state(session, file_id, commit=False)
     pending_ids: list[str] = []
@@ -3359,6 +3668,7 @@ def _finish_model_task_bound(session, task_id: str) -> None:
                 .join(CleaningFile)
                 .where(
                     CleaningFile.batch_id == batch.id,
+                    CleaningFile.dedupe_released_at.is_(None),
                     CleaningDocument.status == "pending",
                 )
                 .order_by(
@@ -3499,8 +3809,12 @@ def process_realtime_model_task(self, task_id: str) -> bool:
             lease.bind(session)
             counts = {"succeeded": 0, "excluded": 0, "review": 0, "failed": 0}
             usage = {"input_tokens": 0, "output_tokens": 0}
+            from ...cleaning import lock_live_source
+
             for page in _iter_realtime_document_pages(session, batch.id):
                 for document in page:
+                    if not lock_live_source(session, document.file_id):
+                        continue
                     document.status = "model_processing"
                     document.stage = "model_running"
                     source_markdown = document.cleaned_markdown
@@ -3534,9 +3848,15 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                         )
                         coverage_warnings: list[str] = []
                         checked_payload = _check_live_consultation_answers(
-                            request, payload, client=client, task=task, session=session,
-                            ordinal=document.sequence, generation=retry_generation,
-                            item_usage=item_usage, coverage_warnings=coverage_warnings,
+                            request,
+                            payload,
+                            client=client,
+                            task=task,
+                            session=session,
+                            ordinal=document.sequence,
+                            generation=retry_generation,
+                            item_usage=item_usage,
+                            coverage_warnings=coverage_warnings,
                         )
                         _record_consultation_coverage_warnings(document, coverage_warnings)
                         _apply_model_payload(
@@ -3582,9 +3902,15 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                             )
                             coverage_warnings = []
                             checked_payload = _check_live_consultation_answers(
-                                request, payload, client=client, task=task, session=session,
-                                ordinal=document.sequence, generation=retry_generation,
-                                item_usage=item_usage, coverage_warnings=coverage_warnings,
+                                request,
+                                payload,
+                                client=client,
+                                task=task,
+                                session=session,
+                                ordinal=document.sequence,
+                                generation=retry_generation,
+                                item_usage=item_usage,
+                                coverage_warnings=coverage_warnings,
                             )
                             _record_consultation_coverage_warnings(document, coverage_warnings)
                             _apply_model_payload(
@@ -3627,11 +3953,21 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 source_metadata=source_metadata,
                                 source_chunking=source_chunking,
                             )
+                    except LeaseLost:
+                        raise
                     except Exception as original_exc:
                         contract_exc = original_exc
                         repaired = False
                         repair_hint = ""
-                        if isinstance(payload, dict) and not isinstance(contract_exc, ConsultationAnswerCheckError):
+                        if isinstance(payload, dict) and not isinstance(
+                            contract_exc,
+                            (
+                                ConsultationAnswerCheckError,
+                                ModelDispatchBlocked,
+                                LegacyReconciliationRequired,
+                                ModelPriceWindowError,
+                            ),
+                        ):
                             if (
                                 batch.strategy_code == "personal_business_consultation"
                                 and str(payload.get("schema_version") or "")
@@ -3652,7 +3988,9 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                     isinstance(policy, dict)
                                     and policy.get("post_contract_retry_enabled") is True
                                 ):
-                                    repair_hint = _post_evidence_retry_hint(contract_exc)
+                                    repair_hint = _post_evidence_retry_hint(
+                                        contract_exc, batch.strategy_code
+                                    )
                         if repair_hint:
                             # One budgeted correction; do not send the rejected result.
                             try:
@@ -3681,9 +4019,15 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 )
                                 coverage_warnings = []
                                 checked_payload = _check_live_consultation_answers(
-                                    request, payload, client=client, task=task, session=session,
-                                    ordinal=document.sequence, generation=retry_generation + 1,
-                                    item_usage=item_usage, coverage_warnings=coverage_warnings,
+                                    request,
+                                    payload,
+                                    client=client,
+                                    task=task,
+                                    session=session,
+                                    ordinal=document.sequence,
+                                    generation=retry_generation + 1,
+                                    item_usage=item_usage,
+                                    coverage_warnings=coverage_warnings,
                                 )
                                 _record_consultation_coverage_warnings(document, coverage_warnings)
                                 _apply_model_payload(
@@ -3709,6 +4053,8 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 usage["input_tokens"] += item_usage["input_tokens"]
                                 usage["output_tokens"] += item_usage["output_tokens"]
                                 repaired = True
+                            except LeaseLost:
+                                raise
                             except Exception as repair_exc:
                                 contract_exc = repair_exc
                         if not repaired:
@@ -3733,35 +4079,7 @@ def process_realtime_model_task(self, task_id: str) -> bool:
                                 source_chunking=source_chunking,
                             )
                     _count_model_result(counts, document)
-                    # A contract-invalid generation-0 response can be
-                    # replaced by generation 1.  Both successful provider
-                    # operations have been consumed by this projection and
-                    # must be fenced in the same transaction; unrelated
-                    # unknown/failed rows remain untouched.
-                    operations = session.scalars(
-                        select(CleaningOperation).where(
-                            CleaningOperation.owner_id == task.id,
-                            CleaningOperation.kind == "bailian_realtime_call",
-                            CleaningOperation.ordinal == document.sequence,
-                            CleaningOperation.state == "succeeded",
-                            CleaningOperation.provider_marker.in_(
-                                [
-                                    f"realtime:{task.id}:{request.item_id}:{generation}"
-                                    for generation in (
-                                        retry_generation, retry_generation + 1,
-                                        retry_generation + 10000, retry_generation + 10001,
-                                        retry_generation + 20000, retry_generation + 20001,
-                                        retry_generation + 30000, retry_generation + 30001,
-                                        retry_generation + 50000, retry_generation + 50001,
-                                        retry_generation + 60000, retry_generation + 60001,
-                                        retry_generation + 80000, retry_generation + 80001,
-                                    )
-                                ]
-                            ),
-                        )
-                    ).all()
-                    for operation in operations:
-                        mark_business_applied(session, operation)
+                    _apply_realtime_receipts(session, task, document, retry_generation)
                     session.commit()
             task.result_counts = counts
             task.actual_usage = usage
@@ -3880,6 +4198,50 @@ def _write_batch_files(
     return paths
 
 
+def _resume_plan_matches(session, task, descriptors) -> bool:
+    """A retry may fill missing slots, never borrow an ID or resize a frozen shard."""
+    counts = task.result_counts or {}
+    previous = counts.get("batch_artifacts")
+    inputs = list(task.provider_input_file_ids or [])
+    batches = get_provider_batch_ids(task)
+    if previous is None:
+        return not inputs and not batches and not counts.get("batch_artifacts_complete")
+    if (
+        not isinstance(previous, dict)
+        or counts.get("batch_artifacts_complete") is not True
+        or type(counts.get("batch_artifact_count")) is not int
+        or counts["batch_artifact_count"] != len(descriptors)
+        or previous.keys() != descriptors.keys()
+        or not len(batches) <= len(inputs) <= len(descriptors)
+    ):
+        return False
+    for key, expected in descriptors.items():
+        saved = previous[key]
+        if not isinstance(saved, dict) or any(
+            (field != "custom_ids_sha256" or field in saved) and saved.get(field) != value
+            for field, value in expected.items()
+        ):
+            return False
+    for kind, refs in (("bailian_file_upload", inputs), ("bailian_batch_create", batches)):
+        for ordinal, remote in enumerate(refs):
+            if not session.scalar(
+                select(CleaningOperation.id).where(
+                    CleaningOperation.owner_type == "model_task",
+                    CleaningOperation.owner_id == task.id,
+                    CleaningOperation.batch_id == task.batch_id,
+                    CleaningOperation.provider == "bailian",
+                    CleaningOperation.kind == kind,
+                    CleaningOperation.ordinal == ordinal,
+                    CleaningOperation.request_fingerprint
+                    == descriptors[str(ordinal)]["fingerprint"],
+                    CleaningOperation.state == "succeeded",
+                    CleaningOperation.provider_resource_id == remote,
+                )
+            ):
+                return False
+    return True
+
+
 def _recover_created_provider_batches(
     task_id: str,
     provider_batch_ids: list[str],
@@ -3968,13 +4330,24 @@ def submit_batch_model_task(self, task_id: str) -> bool:
             if task.approval_fingerprint != task.candidate_fingerprint:
                 raise ValueError("候选集已变化，费用确认失效")
             batch = session.get(CleaningBatch, task.batch_id)
+            # Serialize with deletion only until the full candidate set has been claimed.
+            # At most one upload batch of source rows is locked, never during provider I/O.
+            sources = session.scalars(
+                select(CleaningFile.id)
+                .where(
+                    CleaningFile.batch_id == task.batch_id,
+                    CleaningFile.dedupe_released_at.is_(None),
+                )
+                .order_by(CleaningFile.id)
+                .with_for_update()
+            ).all()
             candidate_count = int(
                 session.scalar(
                     select(func.count())
                     .select_from(CleaningDocument)
                     .join(CleaningFile)
                     .where(
-                        CleaningFile.batch_id == task.batch_id,
+                        CleaningFile.id.in_(sources),
                         CleaningDocument.status.in_(("awaiting_model", "model_processing")),
                     )
                 )
@@ -3997,30 +4370,44 @@ def submit_batch_model_task(self, task_id: str) -> bool:
             )
             if current_fingerprint != task.candidate_fingerprint:
                 raise ValueError("模型候选内容已变化，费用确认失效")
+            previous = get_provider_batch_ids(task)
+            if session.scalar(select(unresolved_batch_receipts(task))):
+                task.last_error = "供应商回执未确认，禁止重复提交"
+                session.commit()
+                return False
+            if (
+                previous
+                and "batch_artifacts" not in (task.result_counts or {})
+                and not (task.result_counts or {}).get("batch_artifacts_complete")
+            ):
+                # Legacy rows have no shard manifest and no way to infer missing work.
+                created_batch_ids = list(previous)
+                created_input_ids = list(task.provider_input_file_ids or [])
+                task.status = "batch_running"
+                task.last_error = "重复投递已恢复远端 ID 并继续轮询"
+                batch.status = "model_batch_running"
+                for document in _iter_documents_for_batch(session, task.batch_id):
+                    document.status = "model_processing"
+                    document.stage = "model_batch_running"
+                session.commit()
+                poll_batch_model_task.apply_async(
+                    args=[task_id], queue="ai_model_batch", countdown=60
+                )
+                return False
+            claimed = session.execute(
+                update(CleaningDocument)
+                .where(
+                    CleaningDocument.file_id.in_(sources),
+                    CleaningDocument.status.in_(("awaiting_model", "model_processing")),
+                )
+                .values(status="model_processing", stage="model_batch_uploading")
+            )
+            if claimed.rowcount != task.candidate_count:
+                raise ValueError("模型候选数量与审批快照不一致")
             task.status = "batch_uploading"
             batch.status = "model_batch_uploading"
             session.commit()
             client = _client()
-            if get_provider_batch_ids(task) or task.provider_input_file_ids:
-                task = session.scalar(
-                    select(ModelCleaningTask)
-                    .where(ModelCleaningTask.id == task_id)
-                    .with_for_update()
-                )
-                if task is None or task.status != "batch_uploading":
-                    return False
-                for provider_batch_id in get_provider_batch_ids(task):
-                    client.cancel_batch(provider_batch_id)
-                _delete_provider_files(
-                    client,
-                    task,
-                    list(task.provider_input_file_ids or []),
-                )
-                task.provider_batch_ids = []
-                task.provider_batch_id = None
-                task.provider_input_file_ids = []
-                task.cleanup_status = "not_started"
-                session.commit()
             with tempfile.TemporaryDirectory(prefix="jx-bailian-") as directory:
                 paths = _write_batch_files(
                     Path(directory),
@@ -4028,18 +4415,15 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                     batch,
                     _iter_documents_for_batch(session, task.batch_id),
                 )
-                frozen_artifacts = {}
-                for ordinal, path in enumerate(paths):
-                    artifact_fingerprint, request_count, input_ceiling, output_ceiling = (
-                        _batch_artifact_bounds(path)
-                    )
-                    frozen_artifacts[str(ordinal)] = {
-                        "ordinal": ordinal,
-                        "fingerprint": artifact_fingerprint,
-                        "request_count": request_count,
-                        "input_token_ceiling": input_ceiling,
-                        "output_token_ceiling": output_ceiling,
-                    }
+                frozen_artifacts = {
+                    str(ordinal): _batch_artifact(path, ordinal)
+                    for ordinal, path in enumerate(paths)
+                }
+                if not _resume_plan_matches(session, task, frozen_artifacts):
+                    task.last_error = "分片清单或回执不一致，已阻止重发并保留原资源"
+                    session.commit()
+                    return False
+                original_inputs = list(task.provider_input_file_ids or [])
                 task.result_counts = {
                     **(task.result_counts or {}),
                     "batch_artifacts": frozen_artifacts,
@@ -4090,9 +4474,8 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                     )
                     if task is None or task.status != "batch_uploading":
                         session.rollback()
-                        _cleanup_cancelled_batch_input(client, task_id, input_id)
                         return False
-                    task.provider_input_file_ids = list(input_ids)
+                    task.provider_input_file_ids = input_ids + original_inputs[len(input_ids) :]
                     mark_business_applied(session, upload_operation)
                     session.commit()
                     task = session.scalar(
@@ -4102,7 +4485,6 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                     )
                     if task is None or task.status != "batch_uploading":
                         session.rollback()
-                        _cleanup_cancelled_batch_input(client, task_id, input_id)
                         return False
                     version, effective, valid_until, input_price, output_price, discount = (
                         _price_snapshot("batch")
@@ -4137,7 +4519,7 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                     )
                     batch_ids.append(batch_id)
                     created_batch_ids.append(batch_id)
-                    task.provider_batch_ids = list(batch_ids)
+                    task.provider_batch_ids = batch_ids + previous[len(batch_ids) :]
                     task.provider_batch_id = batch_ids[0]
                     session.commit()
             task = session.scalar(
@@ -4160,6 +4542,43 @@ def submit_batch_model_task(self, task_id: str) -> bool:
         return False
     except Exception as exc:
         logger.exception("batch model submit failed")
+        # The independent receipt survives a local rollback. Never destroy a
+        # reusable file, reverse another worker, or poll a partially sent plan.
+        with SessionLocal() as check:
+            current = check.get(ModelCleaningTask, task_id, with_for_update=True)
+            if (
+                current is None
+                or current.status == "cancelled"
+                or lease_handle is None
+                or current.lease_token != lease_handle.token
+            ):
+                return False
+            if lease is not None:
+                lease.bind(check)
+            if check.scalar(select(unresolved_batch_receipts(current))):
+                current.last_error = "供应商回执未确认，保留输入、批次和费用预占"
+                check.commit()
+                return False
+            counts = current.result_counts or {}
+            if (
+                counts.get("batch_artifacts_complete")
+                and current.status == "batch_uploading"
+                and len(created_batch_ids) != counts.get("batch_artifact_count")
+                and (
+                    created_input_ids
+                    or current.provider_input_file_ids
+                    or check.scalar(select(pending_batch_receipts(current).exists()))
+                )
+            ):
+                first_retry = not counts.get("batch_resume_attempts")
+                current.result_counts = {**counts, "batch_resume_attempts": 1}
+                current.last_error = "分片提交未完成，保留回执待续传"
+                check.commit()
+                if first_retry:
+                    submit_batch_model_task.apply_async(
+                        args=[task_id], queue="ai_model_batch", countdown=60
+                    )
+                return False
         if created_batch_ids:
             try:
                 recovered = _recover_created_provider_batches(
@@ -4167,34 +4586,16 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                     created_batch_ids,
                     created_input_ids,
                     "Batch 已在供应商创建，但本地提交失败；已恢复远端 ID 并继续轮询",
+                    lease_handle=lease_handle,
                 )
             except Exception:
                 logger.exception("failed to recover provider batch IDs after commit failure")
-                recovered = False
-            if recovered == "cancelled":
-                if client is not None:
-                    _cleanup_cancelled_provider_batches(
-                        client,
-                        task_id,
-                        created_batch_ids,
-                        created_input_ids,
-                    )
                 return False
-            if recovered:
+            if recovered is True:
                 poll_batch_model_task.apply_async(
                     args=[task_id], queue="ai_model_batch", countdown=60
                 )
-                return False
-            if client is not None and (created_batch_ids or created_input_ids):
-                # Recovery can fail after the provider accepted a Batch. Do
-                # exact compensating cleanup before entering the local retry
-                # path so returned output/error files are not orphaned.
-                _cleanup_cancelled_provider_batches(
-                    client,
-                    task_id,
-                    created_batch_ids,
-                    created_input_ids,
-                )
+            return False
         replan_batch_id = ""
         with SessionLocal() as session:
             if lease is not None:
@@ -4203,11 +4604,16 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                 select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
             )
             if task:
-                cancelled_task = task.status == "cancelled"
+                if (
+                    task.status == "cancelled"
+                    or not lease_handle
+                    or task.lease_token != lease_handle.token
+                ):
+                    return False
                 task.last_error = safe_exception_message(exc, limit=2000)
                 batch = session.get(CleaningBatch, task.batch_id)
                 if client:
-                    partial_cancel_failed = False
+                    pending_batch_ids: set[str] = set()
                     cleanup_file_ids = {
                         str(file_id)
                         for file_id in [
@@ -4225,57 +4631,44 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                                 for field in ("output_file_id", "error_file_id")
                                 if cancelled.get(field)
                             )
-                        except Exception as cancel_exc:
-                            partial_cancel_failed = True
-                            logger.exception("failed to cancel partial Bailian batch")
-                            existing = session.scalar(
-                                select(ExternalDeletionTask)
-                                .where(
-                                    ExternalDeletionTask.kind == "bailian_batch",
-                                    ExternalDeletionTask.external_id == provider_batch_id,
-                                )
-                                .limit(1)
-                            )
-                            if existing is None:
-                                session.add(
-                                    ExternalDeletionTask(
-                                        kind="bailian_batch",
-                                        external_id=provider_batch_id,
-                                        payload={"model_task_id": task.id},
-                                        attempts=0,
-                                        last_error=safe_exception_message(
-                                            cancel_exc,
-                                            limit=1000,
-                                        ),
-                                    )
-                                )
-                    _delete_provider_files(
-                        client,
-                        task,
-                        sorted(cleanup_file_ids),
+                            if str(cancelled.get("status") or "unknown") not in PROVIDER_TERMINAL:
+                                pending_batch_ids.add(provider_batch_id)
+                        except Exception:
+                            pending_batch_ids.add(provider_batch_id)
+                            logger.warning("failed to confirm partial Bailian batch cancellation")
+                    task.provider_batch_ids = sorted(pending_batch_ids)
+                    task.provider_batch_id = (
+                        task.provider_batch_ids[0] if pending_batch_ids else None
                     )
-                    if partial_cancel_failed:
+                    if pending_batch_ids:
                         task.cleanup_status = "pending_retry"
-                    task.provider_batch_ids = []
-                    task.provider_batch_id = None
-                    task.provider_input_file_ids = []
-                    task.provider_output_file_ids = []
-                    task.provider_error_file_ids = []
-                    if not cancelled_task:
-                        if (
-                            batch is not None
-                            and batch.strategy_code == "course_route_catalog"
-                            and settings.course_catalog_auto_publish
-                        ):
-                            task.status = "failed"
-                            _fail_catalog_auto_run(session, batch, "模型批量任务提交异常")
-                        else:
-                            task.status = "awaiting_approval"
-                            task.approval_fingerprint = ""
-                            task.approved_at = None
-                            if batch:
-                                batch.status = "awaiting_model_approval"
-                elif not cancelled_task:
+                        ensure_bailian_cleanup_tasks(
+                            session,
+                            task,
+                            provider_batch_ids=pending_batch_ids,
+                            provider_file_ids=cleanup_file_ids,
+                            include_file_tasks=False,
+                            last_error="供应商取消尚未确认，保留文件等待重试",
+                        )
+                    else:
+                        _delete_provider_files(client, task, sorted(cleanup_file_ids))
+                        task.provider_input_file_ids = []
+                        task.provider_output_file_ids = []
+                        task.provider_error_file_ids = []
+                    if (
+                        batch is not None
+                        and batch.strategy_code == "course_route_catalog"
+                        and settings.course_catalog_auto_publish
+                    ):
+                        task.status = "failed"
+                        _fail_catalog_auto_run(session, batch, "模型批量任务提交异常")
+                    else:
+                        task.status = "awaiting_approval"
+                        task.approval_fingerprint = ""
+                        task.approved_at = None
+                        if batch:
+                            batch.status = "awaiting_model_approval"
+                else:
                     if (
                         batch is not None
                         and batch.strategy_code == "course_route_catalog"
@@ -4288,7 +4681,7 @@ def submit_batch_model_task(self, task_id: str) -> bool:
                         replan_batch_id = task.batch_id
                         if batch:
                             batch.status = "processing"
-                if not cancelled_task and not (
+                if not (
                     batch is not None
                     and batch.strategy_code == "course_route_catalog"
                     and settings.course_catalog_auto_publish
@@ -4330,8 +4723,8 @@ def _parse_provider_output(content: bytes) -> dict[str, dict[str, Any]]:
         if not raw.strip():
             continue
         row = json.loads(raw)
-        custom_id = str(row.get("custom_id") or "")
-        if not custom_id or custom_id in results:
+        custom_id = row.get("custom_id")
+        if not isinstance(custom_id, str) or not custom_id or custom_id in results:
             raise ValueError(f"Batch结果custom_id缺失或重复：第{line_number}行")
         response = row.get("response") or {}
         body = response.get("body") or {}
@@ -4365,26 +4758,20 @@ def _parse_provider_usage(content: bytes) -> tuple[set[str], dict[str, int], boo
         except Exception:
             complete = False
             continue
-        custom_id = str(row.get("custom_id") or "")
-        if not custom_id or custom_id in ids:
+        custom_id = row.get("custom_id") if isinstance(row, dict) else None
+        if not isinstance(custom_id, str) or not custom_id or custom_id in ids:
             complete = False
             continue
         ids.add(custom_id)
         response = row.get("response") or {}
         body = response.get("body") or {}
         usage = body.get("usage") or (row.get("error") or {}).get("usage") or {}
-        prompt_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
-        completion_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
-        if (
-            not isinstance(prompt_tokens, int)
-            or not isinstance(completion_tokens, int)
-            or prompt_tokens < 0
-            or completion_tokens < 0
-        ):
+        pair = model_usage_pair(usage)
+        if not pair:
             complete = False
             continue
-        totals["prompt_tokens"] += prompt_tokens
-        totals["completion_tokens"] += completion_tokens
+        totals["prompt_tokens"] += pair[0]
+        totals["completion_tokens"] += pair[1]
     return ids, totals, complete
 
 
@@ -4399,17 +4786,12 @@ def _delete_provider_files(
             client.delete_file(file_id)
         except Exception as exc:
             failed.append(file_id)
-            with SessionLocal() as cleanup_session:
-                cleanup_session.add(
-                    ExternalDeletionTask(
-                        kind="bailian_file",
-                        external_id=file_id,
-                        payload={"model_task_id": task.id},
-                        attempts=0,
-                        last_error=safe_exception_message(exc, limit=1000),
-                    )
-                )
-                cleanup_session.commit()
+            ensure_bailian_cleanup_tasks(
+                object_session(task),
+                task,
+                provider_file_ids=[file_id],
+                last_error=safe_exception_message(exc, limit=1000),
+            )
     if failed:
         task.cleanup_status = "pending_retry"
     elif task.cleanup_status != "pending_retry":
@@ -4430,7 +4812,15 @@ def _cleanup_provider_files_for_task(
         task = session.scalar(
             select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
         )
-        if task is None:
+        if task is None or task.status in {"cancelled", "validating"}:
+            return
+        if task.status == "batch_running" and set(file_ids).intersection(
+            [
+                *(task.provider_input_file_ids or []),
+                *(task.provider_output_file_ids or []),
+                *(task.provider_error_file_ids or []),
+            ]
+        ):
             return
         failed_file_ids = _delete_provider_files(client, task, file_ids)
         clear_successful_bailian_file_tasks(
@@ -4462,7 +4852,7 @@ def _cleanup_cancelled_provider_batches(
         for provider_batch_id in provider_batch_ids:
             try:
                 cancelled = client.cancel_batch(provider_batch_id)
-                provider_status = str(cancelled.get("status") or "cancelled")
+                provider_status = str(cancelled.get("status") or "unknown")
                 returned_output_id = str(cancelled.get("output_file_id") or "")
                 returned_error_id = str(cancelled.get("error_file_id") or "")
                 if returned_output_id:
@@ -4512,39 +4902,6 @@ def _cleanup_cancelled_provider_batches(
         session.commit()
 
 
-def _cleanup_cancelled_batch_input(
-    client: BailianClient,
-    task_id: str,
-    file_id: str,
-) -> None:
-    """Delete an input uploaded after cancellation, with exact retry fallback."""
-
-    try:
-        client.delete_file(file_id)
-        return
-    except Exception as exc:
-        with SessionLocal() as session:
-            existing = session.scalar(
-                select(ExternalDeletionTask)
-                .where(
-                    ExternalDeletionTask.kind == "bailian_file",
-                    ExternalDeletionTask.external_id == file_id,
-                )
-                .limit(1)
-            )
-            if existing is None:
-                session.add(
-                    ExternalDeletionTask(
-                        kind="bailian_file",
-                        external_id=file_id,
-                        payload={"model_task_id": task_id},
-                        attempts=0,
-                        last_error=safe_exception_message(exc, limit=1000),
-                    )
-                )
-            session.commit()
-
-
 @celery_app.task(
     name="ai_management.poll_batch_model_task",
     bind=True,
@@ -4581,8 +4938,6 @@ def poll_batch_model_task(self, task_id: str) -> bool:
     lease_handle: LeaseHandle | None = None
     fallback_pending_ids: list[str] = []
     fallback_shard_ids: list[str] = []
-    created_repair_batch_ids: list[str] = []
-    created_repair_input_ids: list[str] = []
     try:
         client = _client()
         with SessionLocal() as session:
@@ -4600,6 +4955,23 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                 select(ModelCleaningTask).where(ModelCleaningTask.id == task_id).with_for_update()
             )
             if task is None or task.status not in {"batch_running", "validating"}:
+                return False
+            if (task.result_counts or {}).get("_batch_projected") is True:
+                # Projection and cleanup tickets committed together. A crash in
+                # local finalization must not download, charge or project again.
+                saved_files = [
+                    *(task.provider_input_file_ids or []),
+                    *(task.provider_output_file_ids or []),
+                    *(task.provider_error_file_ids or []),
+                ]
+                session.rollback()
+                _finish_model_task(task_id, lease_handle)
+                _cleanup_provider_files_for_task(client, task_id, saved_files)
+                return True
+            resume = (task.result_counts or {}).get("_repair_resume")
+            if resume and session.scalar(select(unresolved_batch_receipts(task))):
+                task.last_error = "修复分片回执未确认，保留原始批次与费用预占"
+                session.commit()
                 return False
             provider_batch_ids = get_provider_batch_ids(task)
             if not provider_batch_ids:
@@ -4802,10 +5174,11 @@ def poll_batch_model_task(self, task_id: str) -> bool:
             }
             batch_usage: dict[str, dict[str, int]] = {}
             batch_usage_complete: dict[str, bool] = {}
+            batch_ids_seen: dict[str, set[str]] = {}
             returned_ids: set[str] = set()
             error_fetch_failed = False
             try:
-                for output_id in output_ids:
+                for output_id in () if resume else output_ids:
                     try:
                         content = client.get_file_content(output_id)
                     except Exception as exc:
@@ -4843,20 +5216,17 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                         totals = batch_usage.setdefault(
                             provider_id, {"prompt_tokens": 0, "completion_tokens": 0}
                         )
+                        batch_ids_seen.setdefault(provider_id, set()).update(parsed)
                         complete = True
                         for item in parsed.values():
-                            item_usage = item.get("usage") or {}
-                            prompt_tokens = item_usage.get("prompt_tokens")
-                            completion_tokens = item_usage.get("completion_tokens")
-                            if not isinstance(prompt_tokens, int) or not isinstance(
-                                completion_tokens, int
-                            ):
+                            pair = model_usage_pair(item.get("usage"))
+                            if not pair:
                                 complete = False
-                                break
-                            totals["prompt_tokens"] += prompt_tokens
-                            totals["completion_tokens"] += completion_tokens
+                                continue
+                            totals["prompt_tokens"] += pair[0]
+                            totals["completion_tokens"] += pair[1]
                         batch_usage_complete[provider_id] = complete
-                for error_id in error_ids:
+                for error_id in () if resume else error_ids:
                     try:
                         content = client.get_file_content(error_id)
                     except Exception as exc:
@@ -4878,6 +5248,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                     returned_ids.update(error_custom_ids)
                     provider_id = error_to_provider.get(str(error_id))
                     if provider_id:
+                        batch_ids_seen.setdefault(provider_id, set()).update(error_custom_ids)
                         totals = batch_usage.setdefault(
                             provider_id, {"prompt_tokens": 0, "completion_tokens": 0}
                         )
@@ -4947,7 +5318,19 @@ def poll_batch_model_task(self, task_id: str) -> bool:
             retry_count = 0
             small_retry_documents: list[CleaningDocument] = []
             retry_hints: dict[str, str] = {}
+            if resume:
+                counts = resume["counts"]
             for document in _iter_documents_for_batch(session, task.batch_id):
+                if resume:
+                    ctx = (document.audit_json or {}).get("_model_review_request") or {}
+                    hint = resume["hints"].get(ctx.get("repair_hint_sha256"))
+                    if not hint:
+                        task.last_error = "修复候选与冻结清单不一致，已阻止发送"
+                        session.commit()
+                        return False
+                    retry_hints[document.id] = hint
+                    retry_count += 1
+                    continue
                 source_markdown = document.cleaned_markdown
                 source_metadata = dict(document.metadata_json or {})
                 source_chunking = dict(document.chunking_json or {})
@@ -4971,15 +5354,23 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                     elif retry_count == 100:
                         small_retry_documents.clear()
                     continue
-                item_usage = item.get("usage") or {}
-                usage["input_tokens"] += int(item_usage.get("prompt_tokens") or 0)
-                usage["output_tokens"] += int(item_usage.get("completion_tokens") or 0)
+                pair = model_usage_pair(item.get("usage"))
+                item_usage = {}
+                if pair:
+                    usage["input_tokens"] += pair[0]
+                    usage["output_tokens"] += pair[1]
                 try:
                     coverage_warnings: list[str] = []
                     checked_payload = _check_live_consultation_answers(
-                        request, item["payload"], client=client, task=task, session=session,
-                        ordinal=document.sequence, generation=0,
-                        item_usage=item_usage, coverage_warnings=coverage_warnings,
+                        request,
+                        item["payload"],
+                        client=client,
+                        task=task,
+                        session=session,
+                        ordinal=document.sequence,
+                        generation=0,
+                        item_usage=item_usage,
+                        coverage_warnings=coverage_warnings,
                     )
                     _record_consultation_coverage_warnings(document, coverage_warnings)
                     _apply_model_payload(
@@ -5010,11 +5401,19 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             if document.status == "excluded"
                             else ("review" if document.status == "review_required" else "succeeded")
                         ] += 1
-                except (ConsultationAnswerCheckError, ModelPriceWindowError) as exc:
+                except (
+                    ConsultationAnswerCheckError,
+                    ModelPriceWindowError,
+                    ModelDispatchBlocked,
+                    LegacyReconciliationRequired,
+                ) as exc:
                     _mark_contract_failure(document, exc, final=True)
                     _apply_source_markdown_fallback(
-                        document, batch.strategy_code, source_markdown=source_markdown,
-                        source_metadata=source_metadata, source_chunking=source_chunking,
+                        document,
+                        batch.strategy_code,
+                        source_markdown=source_markdown,
+                        source_metadata=source_metadata,
+                        source_chunking=source_chunking,
                     )
                     counts["review" if document.status == "review_required" else "failed"] += 1
                 except Exception as exc:
@@ -5025,19 +5424,17 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                         small_retry_documents.append(document)
                     elif retry_count == 100:
                         small_retry_documents.clear()
+                if item_usage or batch.strategy_code == "personal_business_consultation":
+                    _apply_realtime_receipts(session, task, document, 0)
+            if resume and (retry_count != resume["n"] or retry_count < 100):
+                task.last_error = "修复候选数量已变化，已阻止发送"
+                session.commit()
+                return False
             task.actual_usage = usage
             for provider_id, provider_usage in batch_usage.items():
                 if batch_usage_complete.get(provider_id):
-                    _settle_batch_provider_operation(task_id, provider_id, provider_usage)
-                    operation = session.scalar(
-                        select(CleaningOperation).where(
-                            CleaningOperation.owner_id == task_id,
-                            CleaningOperation.kind == "bailian_batch_create",
-                            CleaningOperation.provider_resource_id == provider_id,
-                        )
-                    )
-                    if operation is not None:
-                        mark_business_applied(session, operation)
+                    receipt = _batch_receipt_for(task, provider_id, batch_ids_seen[provider_id])
+                    _settle_batch_provider_operation(receipt, provider_id, provider_usage)
             retry_round = int((task.result_counts or {}).get("retry_round") or 0)
             if retry_count and retry_round < 1:
                 old_file_ids = [
@@ -5080,9 +5477,15 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 return False
                             coverage_warnings = []
                             checked_payload = _check_live_consultation_answers(
-                                request, payload, client=client, task=task, session=session,
-                                ordinal=document.sequence, generation=1,
-                                item_usage=item_usage, coverage_warnings=coverage_warnings,
+                                request,
+                                payload,
+                                client=client,
+                                task=task,
+                                session=session,
+                                ordinal=document.sequence,
+                                generation=1,
+                                item_usage=item_usage,
+                                coverage_warnings=coverage_warnings,
                             )
                             _record_consultation_coverage_warnings(document, coverage_warnings)
                             _apply_model_payload(
@@ -5142,6 +5545,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 counts["fallback"] += 1
                             else:
                                 counts["failed"] += 1
+                        _apply_realtime_receipts(session, task, document, 0)
                     task.actual_usage = usage
                 else:
                     with tempfile.TemporaryDirectory(prefix="jx-bailian-retry-") as directory:
@@ -5152,20 +5556,27 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             _iter_documents_for_batch(session, task.batch_id),
                             repair_hints=retry_hints,
                         )
-                        frozen_repair_artifacts = {}
-                        for ordinal, path in enumerate(retry_paths):
-                            artifact_fingerprint, request_count, input_ceiling, output_ceiling = (
-                                _batch_artifact_bounds(path)
-                            )
-                            frozen_repair_artifacts[str(ordinal)] = {
-                                "ordinal": ordinal,
-                                "fingerprint": artifact_fingerprint,
-                                "request_count": request_count,
-                                "input_token_ceiling": input_ceiling,
-                                "output_token_ceiling": output_ceiling,
-                            }
+                        frozen_repair_artifacts = {
+                            str(ordinal): _batch_artifact(path, ordinal)
+                            for ordinal, path in enumerate(retry_paths)
+                        }
+                        if resume and frozen_repair_artifacts != (task.result_counts or {}).get(
+                            "repair_batch_artifacts"
+                        ):
+                            task.last_error = "修复分片与冻结清单不一致，已阻止重发"
+                            session.commit()
+                            return False
                         task.result_counts = {
                             **(task.result_counts or {}),
+                            # Only structural correction templates, no document content or ID map.
+                            "_repair_resume": {
+                                "counts": counts,
+                                "n": retry_count,
+                                "hints": {
+                                    hashlib.sha256(h.encode()).hexdigest(): h
+                                    for h in set(retry_hints.values())
+                                },
+                            },
                             "repair_batch_artifacts": frozen_repair_artifacts,
                             "repair_batch_artifacts_complete": True,
                             "repair_batch_artifact_count": len(frozen_repair_artifacts),
@@ -5174,16 +5585,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                         retry_input_ids: list[str] = []
                         retry_batch_ids: list[str] = []
 
-                        def abort_cancelled_repair_submission() -> bool:
-                            session.rollback()
-                            if created_repair_batch_ids or created_repair_input_ids:
-                                _cleanup_cancelled_provider_batches(
-                                    client,
-                                    task_id,
-                                    created_repair_batch_ids,
-                                    created_repair_input_ids,
-                                )
-                            return False
+                        retry_uploads = []
 
                         for path in retry_paths:
                             task = session.scalar(
@@ -5191,11 +5593,8 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 .where(ModelCleaningTask.id == task_id)
                                 .with_for_update()
                             )
-                            if task is None or task.status not in {
-                                "batch_running",
-                                "validating",
-                            }:
-                                return abort_cancelled_repair_submission()
+                            if task is None or task.status not in {"batch_running", "validating"}:
+                                return False
                             descriptor = frozen_repair_artifacts[str(len(retry_input_ids))]
                             artifact_fingerprint = descriptor["fingerprint"]
                             input_ceiling = descriptor["input_token_ceiling"]
@@ -5221,30 +5620,15 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 sender=lambda path=path: client.upload_batch_path(str(path)),
                             )
                             retry_input_ids.append(input_id)
-                            created_repair_input_ids.append(input_id)
+                            retry_uploads.append(upload_operation)
                             task = session.scalar(
                                 select(ModelCleaningTask)
                                 .where(ModelCleaningTask.id == task_id)
                                 .with_for_update()
+                                .execution_options(populate_existing=True)
                             )
-                            if task is None or task.status not in {
-                                "batch_running",
-                                "validating",
-                            }:
-                                return abort_cancelled_repair_submission()
-                            task.provider_input_file_ids = list(retry_input_ids)
-                            mark_business_applied(session, upload_operation)
-                            session.commit()
-                            task = session.scalar(
-                                select(ModelCleaningTask)
-                                .where(ModelCleaningTask.id == task_id)
-                                .with_for_update()
-                            )
-                            if task is None or task.status not in {
-                                "batch_running",
-                                "validating",
-                            }:
-                                return abort_cancelled_repair_submission()
+                            if task is None or task.status not in {"batch_running", "validating"}:
+                                return False
                             version, effective, valid_until, input_price, output_price, discount = (
                                 _price_snapshot("batch")
                             )
@@ -5278,36 +5662,8 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                                 sender=lambda: client.create_batch(input_id),
                             )
                             retry_batch_ids.append(retry_batch_id)
-                            created_repair_batch_ids.append(retry_batch_id)
-                            task = session.scalar(
-                                select(ModelCleaningTask)
-                                .where(ModelCleaningTask.id == task_id)
-                                .with_for_update()
-                            )
-                            if task is None or task.status not in {
-                                "batch_running",
-                                "validating",
-                            }:
-                                return abort_cancelled_repair_submission()
-                            task.provider_batch_ids = list(retry_batch_ids)
-                            task.provider_batch_id = retry_batch_ids[0]
-                            result_counts = {
-                                key: value
-                                for key, value in (task.result_counts or {}).items()
-                                if key != "provider_terminal_batches"
-                            }
-                            result_counts["provider_batch_generation"] = (
-                                int(result_counts.get("provider_batch_generation") or 0) + 1
-                            )
-                            task.result_counts = result_counts
-                            ensure_bailian_cleanup_tasks(
-                                session,
-                                task,
-                                provider_file_ids=old_file_ids,
-                            )
-                            task.provider_output_file_ids = []
-                            task.provider_error_file_ids = []
-                            session.commit()
+                            # The operation ledger owns late receipts. Keep the previous
+                            # generation intact until the complete repair plan is durable.
                         task = session.scalar(
                             select(ModelCleaningTask)
                             .where(ModelCleaningTask.id == task_id)
@@ -5317,7 +5673,7 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             "batch_running",
                             "validating",
                         }:
-                            return abort_cancelled_repair_submission()
+                            return False
                     if not retry_batch_ids:
                         # The preceding provider facts are already durable.
                         # Release the poller's task lock, acquire admission
@@ -5336,10 +5692,10 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                             "batch_running",
                             "validating",
                         }:
-                            return abort_cancelled_repair_submission()
+                            return False
                         batch = session.get(CleaningBatch, task.batch_id)
                         if batch is None:
-                            return abort_cancelled_repair_submission()
+                            return False
                         retry_documents = list(
                             session.scalars(
                                 select(CleaningDocument)
@@ -5406,6 +5762,9 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                         _cleanup_provider_files_for_task(client, task_id, old_file_ids)
                         _queue_publication_outputs(fallback_pending_ids, fallback_shard_ids)
                         return True
+                    for upload in retry_uploads:
+                        mark_business_applied(session, upload)
+                    ensure_bailian_cleanup_tasks(session, task, provider_file_ids=old_file_ids)
                     task.provider_input_file_ids = retry_input_ids
                     task.provider_output_file_ids = []
                     task.provider_error_file_ids = []
@@ -5414,10 +5773,15 @@ def poll_batch_model_task(self, task_id: str) -> bool:
                     result_counts = {
                         key: value
                         for key, value in (task.result_counts or {}).items()
-                        if key != "provider_terminal_batches"
+                        if key not in ("provider_terminal_batches", "_repair_resume")
                     }
                     task.result_counts = {
                         **result_counts,
+                        "provider_batch_generation": int(
+                            result_counts.get("provider_batch_generation") or 0
+                        )
+                        + 1,
+                        "_previous_terminal_ids": sorted(previous_terminal),
                         "retry_round": 1,
                         "retry_candidate_count": retry_count,
                         "candidate_count": task.candidate_count,
@@ -5475,6 +5839,13 @@ def poll_batch_model_task(self, task_id: str) -> bool:
             ]
             previous = task.result_counts or {}
             task.result_counts = {
+                **{
+                    key: value
+                    for key, value in previous.items()
+                    if key.startswith(("batch_artifact", "repair_batch_artifact"))
+                },
+                "_batch_projected": True,
+                "_previous_terminal_ids": previous.get("_previous_terminal_ids", []),
                 "candidate_count": task.candidate_count,
                 "succeeded": counts["succeeded"] + int(previous.get("prior_succeeded") or 0),
                 "excluded": counts["excluded"] + int(previous.get("prior_excluded") or 0),
@@ -5501,30 +5872,6 @@ def poll_batch_model_task(self, task_id: str) -> bool:
         return False
     except Exception as exc:
         logger.exception("batch model polling failed")
-        if created_repair_batch_ids:
-            try:
-                recovered = _recover_created_provider_batches(
-                    task_id,
-                    created_repair_batch_ids,
-                    created_repair_input_ids,
-                    "Batch 修复任务已在供应商创建，但本地提交失败；已恢复远端 ID 并继续轮询",
-                )
-            except Exception:
-                logger.exception("failed to recover repair provider batch IDs")
-                recovered = False
-            if recovered == "cancelled":
-                _cleanup_cancelled_provider_batches(
-                    client,
-                    task_id,
-                    created_repair_batch_ids,
-                    created_repair_input_ids,
-                )
-                return False
-            if recovered:
-                poll_batch_model_task.apply_async(
-                    args=[task_id], queue="ai_model_batch", countdown=60
-                )
-                return False
         # A provider/DB connection failure is not evidence that the remote
         # Batch reached a terminal state.  Keep the task observable and poll
         # again; only an explicit provider terminal status may atomically fail
@@ -5582,6 +5929,13 @@ def publish_dify_shard(self, shard_id: str) -> bool:
     replaced_document_id = ""
     try:
         with SessionLocal() as session:
+            from ...cleaning import lock_live_source
+
+            file_id = session.scalar(
+                select(DifyPublicationShard.file_id).where(DifyPublicationShard.id == shard_id)
+            )
+            if not file_id or not lock_live_source(session, file_id):
+                return False
             shard = session.scalar(
                 select(DifyPublicationShard)
                 .where(DifyPublicationShard.id == shard_id)

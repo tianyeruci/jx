@@ -255,6 +255,9 @@ keep_block_ids、drop_block_ids、topic、time_sensitive、confidence、knowledg
 - 每个 knowledge_unit 必须包含 unit_id、title、topic、problem、conclusion、reasoning、
   applicable_conditions、actions、risks_or_limits、source_block_ids；没有依据的字段留空。
 - knowledge_units 只能引用 keep_block_ids 中的来源块；不要编造数字、日期、人物、结果或承诺。
+- 区分全文分类和单元举证。全文必须逐块归类，不合并、不跳号，不要用范围缩写；最后核对两个列表的总数和输入完全一致。
+- 每个单元的 source_block_ids 只列直接支撑结论的具体编号，优先取 1 至 8 个，最多 50 个，不要复制整个 keep_block_ids。
+- 数字、日期、数量必须在本单元引用块中逐字出现。不要用阿拉伯数字编号、概括步骤数量或换算中文数字；actions 中每项直接写动作。
 - 如果一篇文章只有一个完整主题，knowledge_units 只返回一个；若包含多个互不依赖的主题，可拆成多个。
 business_relevance 是分类标签，不是相关度分数，也不是布尔值。返回格式示例：
 {"disposition":"keep","business_relevance":"direct","reason_code":"business_method","keep_block_ids":["b001"],"drop_block_ids":[],"topic":"产品与客户","time_sensitive":false,"confidence":0.8,"knowledge_units":[{"unit_id":"u001","title":"定位验证","topic":"产品与客户","problem":"客户问题不清晰","conclusion":"先访谈客户再验证定位","reasoning":"来源明确给出验证顺序","applicable_conditions":["需要确认真实客户问题"],"actions":["访谈客户","验证定位"],"risks_or_limits":["不能把计划当成结果"],"source_block_ids":["b001"]}]}"""
@@ -327,13 +330,73 @@ JSON 必须且只能包含 direction_candidate、description、problems、audien
 highlights、learning_outcomes、route_target；无证据的字段使用空字符串或空数组。"""
 
 
+def _xiaobot_partition_prompt(request: PromptRequest, *, correction: bool) -> str:
+    ids = sorted(request.blocks)
+    if not ids or not all(re.fullmatch(r"b[0-9]{1,9}", key) for key in ids):
+        return _POST_SYSTEM_PROMPT
+    if len(ids) < 2 or any(
+        len(key) != len(ids[0]) or int(key[1:]) != int(ids[0][1:]) + i for i, key in enumerate(ids)
+    ):
+        return _POST_SYSTEM_PROMPT
+    sample = f"{ids[0]}..{ids[-1]}"
+    base = _POST_SYSTEM_PROMPT.replace(
+        "只能列出输入中的 block ID",
+        "只列输入中的单个 block ID 或连续闭区间",
+    ).replace(
+        "不合并、不跳号，不要用范围缩写",
+        "按每段连续的相同分类合并编号。仅这两个数组可写闭区间，例如全文连续同类时用"
+        f'["{sample}"] 表示从首块到末块（含两端）。分类变化处必须分段，单独一块只写编号',
+    ) + (
+        "\n先完成逐块分类。单元只列最直接支持该单元的几个具体来源编号，严禁在 source_block_ids 中写范围。"
+        "不要把分类清单抄进单元。用简短定性表述，不生成序号、计数、日期或百分比，标题也遵守。"
+        "原文中的数值保留于直接引用的证据中。不要拼凑分散的观点或遗漏独立主题。"
+    )
+
+    if not correction:
+        return base
+    # Demonstrate only one representation on the single correction attempt.
+    # In particular, the generic one-block example is invalid for a long post.
+    prefix, marker, raw = _POST_SYSTEM_PROMPT.partition("返回格式示例：")
+    example = json.loads(raw)
+    example["keep_block_ids"] = [f"{sample}!drop"]
+    example["knowledge_units"][0]["source_block_ids"] = [ids[0]]
+    example["knowledge_units"][0]["actions"] = []
+    prefix = prefix.replace(
+        "只能列出输入中的 block ID，且两者合起来必须覆盖全部 block",
+        "必须完整、互斥地覆盖所有输入，按下方纠正格式输出",
+    ).replace(
+        "不合并、不跳号，不要用范围缩写；最后核对两个列表的总数和输入完全一致",
+        "不要抄写整个保留列表；用下方全范围减去明确删除项",
+    )
+    return (
+        prefix
+        + "\n本轮纠正格式：逐块判断，把所有排除块的单个编号写入 drop_block_ids，无排除时填 []。"
+        + f'其余块全部应保留时，keep_block_ids 必须明确写 ["{sample}!drop"]，'
+        + "表示从首块到末块扣除上述排除项，不能省略 !drop。整篇排除时 keep_block_ids 和 "
+        + 'knowledge_units 都填 []，drop_block_ids 写 ["'
+        + sample
+        + '"]。无法判断时 review。'
+        + "每个独立主题提炼简洁的定性标题和完整结论，保留必要的适用条件、行动和风险。"
+        + "标题、结论、行动等文字一律不写阿拉伯数字，不编序号，不换算数量。"
+        + "数值事实只通过所引原文保留。单元只引用最直接支撑本单元的具体编号，"
+        + "优先一至五个。source_block_ids 禁止范围、禁止 !drop、禁止引用排除项。"
+        + "示例只演示结构，不能照抄内容或示例单元的编号。"
+        + marker
+        + json.dumps(example, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
 def build_prompt_messages(
     request: PromptRequest,
     *,
     repair_hint: str = "",
 ) -> list[dict[str, str]]:
     if request.strategy_code in POST_STRATEGIES:
-        system = _POST_SYSTEM_PROMPT
+        system = (
+            _xiaobot_partition_prompt(request, correction=bool(repair_hint.strip()))
+            if request.strategy_code == "xiaobot_post"
+            else _POST_SYSTEM_PROMPT
+        )
     elif request.strategy_code == "personal_business_consultation":
         system = _CONSULTATION_SYSTEM_PROMPT
     elif request.strategy_code == "course_route_catalog":
@@ -357,7 +420,12 @@ def build_prompt_messages(
         {"role": "system", "content": system},
         {
             "role": "user",
-            "content": "请根据以下 JSON 来源块返回 JSON 结果：\n"
+            "content": (
+                f"共 {len(request.blocks)} 个来源块，逐一核对 keep_block_ids 和 drop_block_ids。\n"
+                if request.strategy_code in POST_STRATEGIES
+                else ""
+            )
+            + "请根据以下 JSON 来源块返回 JSON 结果：\n"
             + json.dumps(payload, ensure_ascii=False, sort_keys=True)
             + (
                 "\n\n上一次输出未通过结构契约。请在不改写来源正文的前提下"
@@ -524,16 +592,59 @@ def _normalize_post_semantic_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def _expand_partition(ids: list[str], available: set[str]) -> list[str]:
+    """Expand explicit closed ranges only, bounded by this article's known block count."""
+    result = []
+    for item in ids:
+        if ".." not in item:
+            result.append(item)
+            continue
+        match = re.fullmatch(r"b([0-9]{1,9})\.\.b([0-9]{1,9})", item)
+        if not match:
+            raise ValueError("来源分类区间格式错误")
+        first, last = match.groups()
+        start, end = int(first), int(last)
+        if len(first) != len(last) or end < start or len(result) + end - start + 1 > len(available):
+            raise ValueError("来源分类区间越界或重复")
+        for n in range(start, end + 1):
+            key = f"b{n:0{len(first)}d}"
+            if key not in available:
+                raise ValueError("来源分类区间包含未知来源块")
+            result.append(key)
+    return result
+
+
+_POST_NUMBER = re.compile(r"(?<![A-Za-z0-9_])\d+(?:[.,]\d+)*[%％]?(?![A-Za-z0-9_])")
+
+
 def validate_semantic_response(
     strategy_code: str,
     payload: dict[str, Any],
     *,
     available_block_ids: set[str],
     source_blocks: dict[str, str] | None = None,
+    correction: bool = False,
 ) -> PostSemanticResponse:
     if strategy_code not in POST_STRATEGIES:
         raise ValueError("该校验器只适用于帖子/文章策略")
     result = PostSemanticResponse.model_validate(_normalize_post_semantic_payload(payload))
+    if strategy_code == "xiaobot_post":
+        result.drop_block_ids = _expand_partition(result.drop_block_ids, available_block_ids)
+        keep = result.keep_block_ids
+        if correction and len(keep) == 1 and keep[0].endswith("!drop"):
+            # Only an explicit full-span decision authorizes the subtraction.
+            # Missing IDs in an ordinary list are never inferred.
+            span = keep[0].removesuffix("!drop")
+            full = _expand_partition([span], available_block_ids)
+            if ".." not in span or set(full) != available_block_ids:
+                raise ValueError("来源分类区间必须显式覆盖全部输入")
+            removed = set(result.drop_block_ids)
+            keep = [key for key in full if key not in removed]
+            if not keep:
+                raise ValueError("来源分类区间扣除后无保留块，应明确排除")
+        else:
+            keep = _expand_partition(keep, available_block_ids)
+        result.keep_block_ids = keep
     referenced = result.keep_block_ids + result.drop_block_ids
     if len(referenced) != len(set(referenced)):
         raise ValueError("来源块不能重复归类")
@@ -561,6 +672,7 @@ def validate_semantic_response(
         if source_blocks is not None:
             unit_text = "\n".join(
                 [
+                    unit.title,
                     unit.problem,
                     unit.conclusion,
                     unit.reasoning,
@@ -569,12 +681,8 @@ def validate_semantic_response(
                     *unit.risks_or_limits,
                 ]
             )
-            numeric_tokens = re.findall(
-                r"(?<![A-Za-z0-9_])\d+(?:[.,]\d+)?%?(?![A-Za-z0-9_])",
-                unit_text,
-            )
             unit_evidence = "\n".join(source_blocks[block_id] for block_id in unit.source_block_ids)
-            if any(token not in unit_evidence for token in numeric_tokens):
+            if not set(_POST_NUMBER.findall(unit_text)) <= set(_POST_NUMBER.findall(unit_evidence)):
                 raise ValueError("knowledge_unit包含来源未支持的数字或日期")
     if (
         source_blocks is not None
@@ -679,6 +787,23 @@ def _normalize_consultation_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def model_usage_pair(usage) -> tuple[int, int] | None:
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
+    completion = usage.get("completion_tokens", usage.get("output_tokens"))
+    if type(prompt) is not int or type(completion) is not int or prompt <= 0 or completion < 0:
+        return None
+    for key, expected in (
+        ("input_tokens", prompt),
+        ("output_tokens", completion),
+        ("total_tokens", prompt + completion),
+    ):
+        if key in usage and (type(usage[key]) is not int or usage[key] != expected):
+            return None
+    return prompt, completion
+
+
 class BailianClient:
     """Minimal OpenAI-compatible Bailian client for realtime and Batch APIs."""
 
@@ -762,21 +887,12 @@ class BailianClient:
             raise ModelPayloadError("模型返回了非 JSON 内容") from exc
         if not isinstance(parsed, dict):
             raise ModelPayloadError("百炼结构化输出必须是JSON对象")
-        usage = payload.get("usage") or {}
-        input_tokens = usage.get("prompt_tokens")
-        output_tokens = usage.get("completion_tokens")
-        usage_complete = (
-            isinstance(input_tokens, int)
-            and not isinstance(input_tokens, bool)
-            and input_tokens >= 0
-            and isinstance(output_tokens, int)
-            and not isinstance(output_tokens, bool)
-            and output_tokens >= 0
-        )
+        # Bad meter data holds the reservation. It cannot turn good content into a retry.
+        pair = model_usage_pair(payload.get("usage"))
         return parsed, {
-            "input_tokens": int(input_tokens or 0),
-            "output_tokens": int(output_tokens or 0),
-            "usage_complete": usage_complete,
+            "input_tokens": pair[0] if pair else 0,
+            "output_tokens": pair[1] if pair else 0,
+            "usage_complete": pair is not None,
         }
 
     def upload_batch_file(self, *, name: str, content: bytes) -> str:

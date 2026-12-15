@@ -2,6 +2,10 @@
 
 This is a semantic change log, not a copy of Git diff.
 
+## 2026-12-14 帖子清洗及索引轮询
+
+在首轮清洗提示中明确分类总数、单元引用上限及数字的直接证据，原校验和付费纠偏上限不变。文档索引状态读取成功后恢复一次断连重试机会，仍使用原截止时间并禁止重发创建请求。
+
 ## 2026-08-22T10:04:52+08:00 — jx 远端已备份并启用千问 Batch，核心服务完成强制重建
 
 - **Purpose:** 按用户确认把本地策略落实到 jx，并保留可定位的配置回滚点。
@@ -1127,3 +1131,87 @@ This is a semantic change log, not a copy of Git diff.
   - `ai_management/workers/tasks/model_cleaning.py`
   - `tests/test_model_cleaning_workflow.py`
   - `tests/test_release_acceptance_contract.py`
+
+## 2026-12-15T09:12:51+08:00 — 记录受保护原件的重试条件、清洗回执和分区覆盖验证
+
+- **Purpose:** 记录受保护原件的重试条件、清洗回执和分区覆盖验证
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** 模型批次回执及原件存活条件需要在重试前核对。
+- **After:** 重试前重新确认原件仍有效，核对已结算操作、取消回执和覆盖告警，避免重复发送或复用已删除资料。
+- **Impact / Notes:** 见 docs/YS-服务验收V3续验进度-2026-12-14.md 的 0.104、0.103 和 0.102，保留历史输入后移及正式范围约束。
+- **Validation:** YS 隔离专项及 PostgreSQL 回归见 quote3_check.json、quote3_pg.json。正式写作与重发回读见 ys_postcheck.json、ys_republished.json。
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/model_cleaning.py`
+  - `ai_management/services/bailian_cleanup.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `knowledge_cleaner/dify.py`
+  - `tests/test_model_cleaning_workflow.py`
+
+## 2026-12-15T09:44:41+08:00 — 核对商业顾问发布的入库边界
+
+- **Purpose:** 核对商业顾问发布的入库边界
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** 正式库与隔离测试库的资料数量不同。
+- **After:** 复用原有正式文章、案例和书籍，未改变清洗任务、索引配置或重新上传原件。
+- **Impact / Notes:** 参见 docs/YS-服务验收V3续验进度-2026-12-14.md 0.105。
+- **Validation:** biz_before、biz_final1、biz_final2 对照正式应用。
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/model_cleaning.py`
+  - `ai_management/services/bailian_cleanup.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `knowledge_cleaner/dify.py`
+  - `tests/test_model_cleaning_workflow.py`
+
+## 2026-12-15T10:18:19+08:00 — 回读朋友圈检索的正式资料范围
+
+- **Purpose:** 回读朋友圈检索的正式资料范围
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** 正式资料中存在文章、书籍、案例和缺少类型的记录。
+- **After:** 朋友圈仅接收明确文章，复用原库。没有重传原件或修改清洗策略。
+- **Impact / Notes:** 参见 docs/YS-服务验收V3续验进度-2026-12-14.md 的 0.106。
+- **Validation:** mom_green、mom_replayed、mom_reconciled、mom_final1、mom_final2。
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/model_cleaning.py`
+  - `ai_management/services/bailian_cleanup.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `knowledge_cleaner/dify.py`
+  - `tests/test_model_cleaning_workflow.py`
+
+## 2026-12-15T10:30:57+08:00 — 登记 YS 验收计费额度变更的影响范围
+
+- **Purpose:** 登记 YS 验收计费额度变更的影响范围
+- **Affected modules:**
+  - `model-cleaning-policy — 模型清洗策略规划`
+  - `model-cleaning-orchestration — Batch 生命周期与轮询`
+  - `model-cleaning-contract-tests — 模型清洗契约测试`
+  - `strategy-contracts — 三类策略契约与发布`
+  - `cleaning-contract-tests — 模型清洗契约回归`
+- **Before:** 原模型验收累计上限为 20 元。
+- **After:** 独立验收网关累计上限为 30 元，余额 12.170113 元。
+- **Impact / Notes:** 本次只调整验收计费网关，清洗日限 4 元及单次上限 5 元保留。
+- **Validation:** limit_stage、limit_activated、limit_current 及 0.107 验收记录。
+- **Changed paths:**
+  - `ai_management/cleaning.py`
+  - `ai_management/model_cleaning.py`
+  - `ai_management/services/bailian_cleanup.py`
+  - `ai_management/workers/tasks/model_cleaning.py`
+  - `knowledge_cleaner/dify.py`
+  - `tests/test_model_cleaning_workflow.py`

@@ -874,3 +874,75 @@ This is a semantic change log, not a copy of Git diff.
   - `ai_management/test_ui.py`
   - `tests/test_app_routing.py`
   - `tests/test_cleaning_release_contract.py`
+
+## 2026-12-15T09:12:55+08:00 — 同步工具请求传递与 YS 日常写作正式绑定
+
+- **Purpose:** 同步工具请求传递与 YS 日常写作正式绑定
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+  - `examples-docs — 接口、索引与状态交接文档`
+- **Before:** 当次补充要求在生成输入中的传递不完整，正式写作仍指向旧应用。
+- **After:** 隔离测试覆盖工具补充要求、跨轮和风格优先级。正式仅替换目标写作图、写作绑定和共享 Worker 检索方法，已核对用户重发版本。
+- **Impact / Notes:** 见 docs/YS-服务验收V3续验进度-2026-12-14.md 的 0.104、0.103 和 0.102，保留历史输入后移及正式范围约束。
+- **Validation:** YS 隔离专项及 PostgreSQL 回归见 quote3_check.json、quote3_pg.json。正式写作与重发回读见 ys_postcheck.json、ys_republished.json。
+- **Changed paths:**
+  - `AI管理服务当前状态与后续测试交接.md`
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`
+
+## 2026-12-15T09:44:45+08:00 — 核对追加顾问发布前后的工具流程
+
+- **Purpose:** 核对追加顾问发布前后的工具流程
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+  - `examples-docs — 接口、索引与状态交接文档`
+- **Before:** 日常写作已切换，用户重发三应用。
+- **After:** 顾问仅更新检索和引用，日常写作、朋友圈与摘要的正式流程和绑定对比相同。
+- **Impact / Notes:** 参见 docs/YS-服务验收V3续验进度-2026-12-14.md 0.105。
+- **Validation:** biz_before、biz_final1、biz_final2 对照正式应用。
+- **Changed paths:**
+  - `AI管理服务当前状态与后续测试交接.md`
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`
+
+## 2026-12-15T10:18:24+08:00 — 发布朋友圈工作流与对应 API 输入修复
+
+- **Purpose:** 发布朋友圈工作流与对应 API 输入修复
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+  - `examples-docs — 接口、索引与状态交接文档`
+- **Before:** 补充字段未进入主请求，管理员风格可能超过该工作流上限。
+- **After:** 非空补充字段随主请求传入，风格发送上限为 2500。实测同会话改写保留素材并执行末行要求。
+- **Impact / Notes:** 参见 docs/YS-服务验收V3续验进度-2026-12-14.md 的 0.106。
+- **Validation:** mom_green、mom_replayed、mom_reconciled、mom_final1、mom_final2。
+- **Changed paths:**
+  - `AI管理服务当前状态与后续测试交接.md`
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`
+
+## 2026-12-15T10:31:01+08:00 — 登记 YS 验收计费额度变更的影响范围
+
+- **Purpose:** 登记 YS 验收计费额度变更的影响范围
+- **Affected modules:**
+  - `examples-api — 用户读取与管理员 CRUD API`
+  - `examples-ui — 测试 UI 案例展示与维护`
+  - `examples-tests — 案例与路由回归测试`
+  - `examples-docs — 接口、索引与状态交接文档`
+- **Before:** 原模型验收累计上限为 20 元。
+- **After:** 独立验收网关累计上限为 30 元，余额 12.170113 元。
+- **Impact / Notes:** 已验收的朋友圈应用和 API 版本保持不变。原验收账本 3,540 笔记录逐笔一致。
+- **Validation:** limit_stage、limit_activated、limit_current 及 0.107 验收记录。
+- **Changed paths:**
+  - `AI管理服务当前状态与后续测试交接.md`
+  - `ai_management/api/routers/tools.py`
+  - `ai_management/test_ui.py`
+  - `tests/test_app_routing.py`

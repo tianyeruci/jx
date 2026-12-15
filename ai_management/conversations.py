@@ -4,13 +4,14 @@ import logging
 import time
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, load_only, selectinload
 
 from .cache import cache
+from .chat_stream import StreamControl, chat_conversation_id, check_chat_event
 from .config import get_settings
 from .context import build_context, should_summarize
 from .courses import (
@@ -28,6 +29,7 @@ from .models import (
     BusinessMessage,
     BusinessProfile,
     ExternalDeletionTask,
+    new_id,
 )
 from .privacy import load_public_redaction_rules
 from .security import dify_user
@@ -50,6 +52,7 @@ PUBLIC_REFERENCE_PRIVACY_INSTRUCTION = (
     "只能使用清洗后的“作者”“案例人物A”“匿名参与者”等稳定匿名称谓；"
     "不得输出资料内部 ID、文件名、链接或内部标识占位词。"
 )
+_BUSINESS_STYLE_CAP = 4000 - len(PUBLIC_REFERENCE_PRIVACY_INSTRUCTION) - len("\n\n")
 
 PROGRESS_ANSWER_NODE_ID = "progress_answer"
 QUICK_ANSWER_NODE_ID = "quick_answer"
@@ -80,6 +83,7 @@ def _store_segment(
     session: Session,
     *,
     conversation: BusinessConversation,
+    segment_day: date,
     dify_conversation_id: str,
     anonymous_user: str,
     user_message: BusinessMessage,
@@ -88,13 +92,13 @@ def _store_segment(
     segment = session.scalar(
         select(BusinessConversationSegment).where(
             BusinessConversationSegment.conversation_id == conversation.id,
-            BusinessConversationSegment.segment_date == business_today(),
+            BusinessConversationSegment.segment_date == segment_day,
         )
     )
     if segment is None:
         segment = BusinessConversationSegment(
             conversation_id=conversation.id,
-            segment_date=business_today(),
+            segment_date=segment_day,
             dify_conversation_id=dify_conversation_id,
             dify_user=anonymous_user,
             last_message_at=datetime.now(timezone.utc),
@@ -154,6 +158,7 @@ def _persist_business_result(
             _store_segment(
                 work_session,
                 conversation=conversation_db,
+                segment_day=prepared["segment_day"],
                 dify_conversation_id=actual_dify_conversation_id,
                 anonymous_user=anonymous_user,
                 user_message=user_db,
@@ -171,6 +176,42 @@ def _persist_business_result(
     return recommendation, enqueue_summary
 
 
+def _business_chat_inputs(
+    session: Session,
+    *,
+    user_hash: str,
+    conversation_id: str,
+    user_message_id: str,
+    segment_day: date,
+) -> tuple[dict[str, str], str]:
+    # Use the current summary cursor and exclude this turn's already persisted user row.
+    conversation = session.get(BusinessConversation, conversation_id)
+    if conversation is None or conversation.user_hash != user_hash:
+        raise ServiceError("CONVERSATION_NOT_FOUND", "历史对话不存在", 404, False)
+    context = build_context(session, conversation, user_hash, exclude_message_id=user_message_id)
+    # The published Start field includes the mandatory privacy instruction.
+    configured_style = get_style_prompt(session, "business_answer").strip()[:_BUSINESS_STYLE_CAP]
+    context.inputs.update(
+        {
+            "business_output_style": "\n\n".join(
+                value
+                for value in (
+                    configured_style,
+                    PUBLIC_REFERENCE_PRIVACY_INSTRUCTION,
+                )
+                if value
+            ),
+        }
+    )
+    segment = session.scalar(
+        select(BusinessConversationSegment).where(
+            BusinessConversationSegment.conversation_id == conversation.id,
+            BusinessConversationSegment.segment_date == segment_day,
+        )
+    )
+    return context.inputs, segment.dify_conversation_id if segment else ""
+
+
 def prepare_business_chat(
     session: Session,
     *,
@@ -180,6 +221,7 @@ def prepare_business_chat(
     conversation_id: str | None,
     request_id: str,
     user_display_name: str = "",
+    control: StreamControl | None = None,
 ) -> Iterator[bytes]:
     settings = get_settings()
     query = query.strip()
@@ -193,7 +235,7 @@ def prepare_business_chat(
             False,
         )
     redaction_rules = load_public_redaction_rules(session)
-    query = redaction_rules.sanitize_text(query)
+    query, dify_query = redaction_rules.business_queries(query, max_chars=settings.max_query_chars)
 
     from .services.tool_conversations import user_ownership_lock_key
 
@@ -205,25 +247,33 @@ def prepare_business_chat(
 
     lock_context = None
     try:
+        # Only ownership and identity are needed before the initial commit.
+        # Leave the summary, confirmed fields and candidates for context building.
+        profile_fields = load_only(BusinessProfile.user_id, BusinessProfile.display_name)
         if conversation_id:
-            conversation = session.scalar(
-                select(BusinessConversation).where(
+            owned = session.execute(
+                select(BusinessConversation, BusinessProfile)
+                .outerjoin(
+                    BusinessProfile, BusinessProfile.user_hash == BusinessConversation.user_hash
+                )
+                .options(load_only(BusinessConversation.id), profile_fields)
+                .where(
                     BusinessConversation.id == conversation_id,
                     BusinessConversation.user_hash == user_hash,
                 )
-            )
-            if conversation is None:
+            ).one_or_none()
+            if owned is None:
                 raise ServiceError("CONVERSATION_NOT_FOUND", "历史对话不存在", 404, False)
+            conversation, profile = owned
         else:
+            profile = session.get(BusinessProfile, user_hash, options=[profile_fields])
             conversation = BusinessConversation(
+                id=new_id(),
                 user_hash=user_hash,
                 title=query[:40] or "新对话",
                 last_active_at=datetime.now(timezone.utc),
             )
             session.add(conversation)
-            session.flush()
-
-        profile = session.get(BusinessProfile, user_hash)
         if profile is None:
             profile = BusinessProfile(
                 user_hash=user_hash,
@@ -256,41 +306,17 @@ def prepare_business_chat(
             content="",
             status="pending",
         )
+        if conversation_id:
+            conversation.last_active_at = datetime.now(timezone.utc)
         session.add_all([user_message, assistant_message])
         session.flush()
-        context = build_context(
-            session, conversation, user_hash, exclude_message_id=user_message.id
-        )
-        configured_style = get_style_prompt(session, "business_answer").strip()
-        context.inputs.update(
-            {
-                "business_output_style": "\n\n".join(
-                    value
-                    for value in (
-                        configured_style,
-                        PUBLIC_REFERENCE_PRIVACY_INSTRUCTION,
-                    )
-                    if value
-                ),
-            }
-        )
-        conversation.last_active_at = datetime.now(timezone.utc)
-
-        segment = session.scalar(
-            select(BusinessConversationSegment).where(
-                BusinessConversationSegment.conversation_id == conversation.id,
-                BusinessConversationSegment.segment_date == business_today(),
-            )
-        )
-        dify_conversation_id = segment.dify_conversation_id if segment else ""
         anonymous_user = dify_user(user_id)
         prepared = {
+            # The stream can cross midnight. Keep the whole turn in its initial segment.
+            "segment_day": business_today(),
             "conversation_id": conversation.id,
             "user_message_id": user_message.id,
             "assistant_message_id": assistant_message.id,
-            "dify_conversation_id": dify_conversation_id,
-            "anonymous_user": anonymous_user,
-            "inputs": context.inputs,
         }
         session.commit()
     except Exception:
@@ -311,7 +337,7 @@ def prepare_business_chat(
         answer_parts: list[str] = []
         dify_task_id = ""
         dify_message_id = ""
-        actual_dify_conversation_id = prepared["dify_conversation_id"]
+        actual_dify_conversation_id = ""
         resources: list[dict[str, Any]] = []
         usage_metadata: dict[str, Any] = {}
         final_status = "completed"
@@ -363,37 +389,69 @@ def prepare_business_chat(
                     )
             return events
 
-        yield emit(
-            "request_started",
-            {
-                "request_id": request_id,
-                "conversation_id": prepared["conversation_id"],
-                "message_id": prepared["assistant_message_id"],
-            },
-        )
-        yield emit("status", {"code": "retrieving", "message": "正在检索相关资料…"})
-
         try:
+            yield emit(
+                "request_started",
+                {
+                    "request_id": request_id,
+                    "conversation_id": prepared["conversation_id"],
+                    "message_id": prepared["assistant_message_id"],
+                },
+            )
+            yield emit("status", {"code": "retrieving", "message": "正在检索相关资料…"})
+            if control and control.cancelled:
+                final_status = "stopped"
+                return
             with SessionLocal() as work_session:
+                inputs, actual_dify_conversation_id = _business_chat_inputs(
+                    work_session,
+                    user_hash=user_hash,
+                    conversation_id=prepared["conversation_id"],
+                    user_message_id=prepared["user_message_id"],
+                    segment_day=prepared["segment_day"],
+                )
                 assistant = work_session.get(BusinessMessage, prepared["assistant_message_id"])
-                if assistant:
-                    assistant.status = "streaming"
-                    work_session.commit()
-
-            for item in _business_client().stream_chat(
-                query=query,
+                if assistant is None or assistant.status != "pending":
+                    raise ServiceError("CONFLICT", "当前回答状态已变更", 409, True)
+                assistant.status = "streaming"
+                work_session.commit()
+            if control and control.cancelled:
+                final_status = "stopped"
+                return
+            client = _business_client()
+            original_binding = actual_dify_conversation_id
+            for item in client.stream_chat(
+                query=dify_query,
                 user=anonymous_user,
-                conversation_id=prepared["dify_conversation_id"],
-                inputs=prepared["inputs"],
+                conversation_id=actual_dify_conversation_id,
+                inputs=inputs,
             ):
                 event_name = str(item.get("event") or "")
                 node_id = _dify_node_id(item)
                 node_phase = _answer_phase_for_node(node_id)
-                dify_task_id = str(item.get("task_id") or dify_task_id)
+                data = item.get("data") or {}
+                if not isinstance(data, dict):
+                    raise ServiceError(
+                        "DIFY_RESPONSE_INVALID", "Dify 对话返回了无效数据", 502, True
+                    )
+                dify_task_id = dify_task_id or str(item.get("task_id") or data.get("task_id") or "")
                 dify_message_id = str(item.get("message_id") or dify_message_id)
-                actual_dify_conversation_id = str(
-                    item.get("conversation_id") or actual_dify_conversation_id
-                )
+                try:
+                    actual_dify_conversation_id = chat_conversation_id(
+                        actual_dify_conversation_id, item, data, limit=64
+                    )
+                except ServiceError:
+                    # Failure history is persisted too. Do not attach an ambiguous ID.
+                    actual_dify_conversation_id = original_binding
+                    raise
+                if dify_task_id and not task_announced and control:
+                    control.register(lambda: client.stop_chat(dify_task_id, anonymous_user))
+                if control and control.cancelled:
+                    final_status = "stopped"
+                    return
+                status = check_chat_event(event_name, item, data)
+                if status == "stopped":
+                    raise ServiceError("DIFY_UNAVAILABLE", "Dify 生成已停止", 502, True)
                 if dify_task_id and not task_announced:
                     cache.set_json(
                         f"ai:business-task:{dify_task_id}",
@@ -496,21 +554,6 @@ def prepare_business_chat(
                         for event in switch_answer_phase("final"):
                             yield event
                 elif event_name == "message_end":
-                    status = str(item.get("status") or "completed").lower()
-                    if status in {"failed", "stopped", "error"}:
-                        raise ServiceError(
-                            "DIFY_UNAVAILABLE",
-                            "Dify 生成过程中发生错误",
-                            502,
-                            True,
-                        )
-                    if status not in {"completed", "succeeded", "success"}:
-                        raise ServiceError(
-                            "DIFY_RESPONSE_INVALID",
-                            "Dify 对话返回了无效终态",
-                            502,
-                            True,
-                        )
                     terminal_received = True
                     metadata = item.get("metadata") or {}
                     raw_resources = metadata.get("retriever_resources") or []
@@ -525,13 +568,10 @@ def prepare_business_chat(
                     usage = metadata.get("usage") or {}
                     if isinstance(usage, dict):
                         usage_metadata = usage
-                elif event_name in {"error", "workflow_error"}:
-                    raise ServiceError(
-                        "DIFY_UNAVAILABLE",
-                        "Dify 生成过程中发生错误",
-                        502,
-                        True,
-                    )
+                    break
+            if control and control.cancelled:
+                final_status = "stopped"
+                return
             if not terminal_received:
                 raise ServiceError(
                     "DIFY_RESPONSE_INVALID",
@@ -546,15 +586,21 @@ def prepare_business_chat(
             if final_delta:
                 answer_parts.append(final_delta)
                 yield emit("answer_delta", {"delta": final_delta})
+            if not any(part.strip() for part in answer_parts):
+                raise ServiceError("DIFY_RESPONSE_INVALID", "Dify 未返回有效回答", 502, True)
         except GeneratorExit:
             final_status = "stopped"
-            if dify_task_id:
+            if control:
+                control.disconnect()
+            elif dify_task_id:
                 try:
                     _business_client().stop_chat(dify_task_id, anonymous_user)
                 except Exception:
                     logger.warning("failed to stop Dify task after client disconnect")
             raise
         except ServiceError as exc:
+            if control and exc.code == "DIFY_TIMEOUT":
+                control.stop()
             final_status = "failed"
             error_to_emit = exc
         except Exception:
@@ -567,6 +613,10 @@ def prepare_business_chat(
                 True,
             )
         finally:
+            if control:
+                control.complete()
+                if control.cancelled:
+                    final_status, error_to_emit = "stopped", None
             stop_key = f"ai:business-task-stopped:{dify_task_id}:{user_hash}"
             if dify_task_id and cache.get_json(stop_key):
                 final_status = "stopped"

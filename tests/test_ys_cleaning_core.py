@@ -250,3 +250,205 @@ def test_consultation_retry_hint_requires_literal_source_quote():
 
     hint = _model_contract_retry_hint(ValueError("咨询案例1存在无法回溯的证据引用"))
     assert "evidence.quote" in hint and "逐字" in hint
+
+
+def test_poll_recovers_independent_disconnects_without_recreating():
+    events = iter(["reset", "indexing", "reset", "completed"])
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        event = next(events)
+        if event == "reset":
+            raise httpx.ReadError("reset", request=request)
+        return httpx.Response(200, json={"indexing_status": event})
+
+    client = DifyKnowledgeClient(
+        "https://dify.example/v1", "fixture", "ds", transport=httpx.MockTransport(handler)
+    )
+    try:
+        client.wait_for_indexing(document_id="same", timeout_seconds=2, interval=0)
+    finally:
+        client.close()
+    assert seen == [("GET", "/v1/datasets/ds/documents/same")] * 4
+
+
+def test_post_prompt_constrains_long_sources_before_retry():
+    from ai_management.model_cleaning import PromptRequest, build_prompt_messages
+
+    blocks = {f"b{i:03d}": "来源" for i in range(1, 103)}
+    request = PromptRequest("xiaobot_post", "item", "a" * 64, "测试", blocks)
+    messages = build_prompt_messages(request)
+    assert "最多 50" in messages[0]["content"]
+    assert "阿拉伯数字" in messages[0]["content"]
+    assert "b001..b102" in messages[0]["content"]
+    assert "102 个来源块" in messages[1]["content"]
+    assert "b102" in messages[1]["content"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("conclusion", "1"), ("title", "999"), ("reasoning", "2"), ("problem", "15")],
+)
+def test_post_numbers_require_whole_evidence_tokens(key, value):
+    from ai_management.model_cleaning import validate_semantic_response
+
+    unit = {"unit_id": "u", "title": "访谈", "source_block_ids": ["b"], "conclusion": "访谈"}
+    payload = {
+        "disposition": "keep",
+        "business_relevance": "direct",
+        "reason_code": "method",
+        "keep_block_ids": ["b"],
+        "drop_block_ids": [],
+        "time_sensitive": False,
+        "confidence": 0.9,
+        "knowledge_units": [unit],
+    }
+    source = {"b": "访谈上限为10次，预算为2.5元，增长15%。"}
+    unit[key] = f"上限{value}次"
+    with pytest.raises(ValueError, match="未支持的数字"):
+        validate_semantic_response(
+            "xiaobot_post", payload, available_block_ids=set(source), source_blocks=source
+        )
+    unit[key] = source["b"]
+    validate_semantic_response(
+        "xiaobot_post", payload, available_block_ids=set(source), source_blocks=source
+    )
+
+
+@pytest.mark.parametrize(
+    ("keep", "drop", "cited", "ok"),
+    [
+        (["b001..b003", "b005"], ["b004"], ["b002"], True),
+        (["b001", "b002", "b003", "b005"], ["b004"], ["b002"], True),
+        (["b001..b003"], ["b004"], ["b002"], False),
+        (["b001..b003"], ["b003..b005"], ["b002"], False),
+        (["b001..b005"], [], ["b001..b003"], False),
+        (["b001..b003", "b005"], ["b004"], ["b004"], False),
+        (["b003..b001", "b005"], ["b004"], ["b002"], False),
+        (["b001..b999999999"], [], ["b002"], False),
+    ],
+)
+def test_post_partition_ranges_are_lossless_and_not_evidence(keep, drop, cited, ok):
+    from ai_management.model_cleaning import validate_semantic_response
+
+    blocks = {f"b{i:03d}": "核对客户意愿" for i in range(1, 6)}
+    unit = {
+        "unit_id": "u",
+        "title": "访谈",
+        "conclusion": "核对客户意愿",
+        "source_block_ids": cited,
+    }
+    payload = {
+        "disposition": "keep",
+        "business_relevance": "direct",
+        "reason_code": "method",
+        "keep_block_ids": keep,
+        "drop_block_ids": drop,
+        "time_sensitive": False,
+        "confidence": 0.9,
+        "knowledge_units": [unit],
+    }
+
+    def run():
+        return validate_semantic_response(
+            "xiaobot_post", payload, available_block_ids=set(blocks), source_blocks=blocks
+        )
+
+    if ok:
+        assert run().keep_block_ids == ["b001", "b002", "b003", "b005"]
+        assert payload["keep_block_ids"] == keep
+        del blocks["b002"]
+    with pytest.raises(ValueError):
+        run()
+
+
+def test_compact_partition_retry_does_not_resend_invalid_ids():
+    from ai_management.workers.tasks.model_cleaning import _post_evidence_retry_hint
+
+    hint = _post_evidence_retry_hint(ValueError("来源分类区间越界或重复"), "xiaobot_post")
+    assert "区间" in hint and "source_block_ids" in hint
+
+
+@pytest.mark.parametrize("strategy", ["wechat_public_account_cognition", "zsxq_post"])
+def test_range_correction_never_applies_to_other_post_strategies(strategy):
+    from ai_management.workers.tasks.model_cleaning import _post_evidence_retry_hint
+
+    error = ValueError("knowledge_unit引用未知来源块：['b001..b002']")
+    assert not _post_evidence_retry_hint(error, strategy)
+    assert _post_evidence_retry_hint(error, "xiaobot_post")
+
+
+def test_correction_partition_requires_explicit_exceptions_and_exact_bounds():
+    from ai_management.model_cleaning import validate_semantic_response
+
+    blocks = {f"b{i:03d}": "渠道" for i in range(1, 5)}
+    payload = {
+        "disposition": "keep",
+        "business_relevance": "direct",
+        "reason_code": "method",
+        "keep_block_ids": ["b001..b004!drop"],
+        "drop_block_ids": ["b002"],
+        "time_sensitive": False,
+        "confidence": 0.9,
+        "knowledge_units": [
+            {"unit_id": "u", "title": "渠道", "conclusion": "渠道", "source_block_ids": ["b003"]}
+        ],
+    }
+
+    def run(**changes):
+        return validate_semantic_response(
+            "xiaobot_post",
+            {**payload, **changes},
+            available_block_ids=set(blocks),
+            source_blocks=blocks,
+            correction=True,
+        )
+
+    with pytest.raises(ValueError):
+        validate_semantic_response(
+            "xiaobot_post", payload, available_block_ids=set(blocks), source_blocks=blocks
+        )
+    assert run().keep_block_ids == ["b001", "b003", "b004"]
+    with pytest.raises(ValueError):
+        run(drop_block_ids=["b001..b004"], knowledge_units=[])
+    excluded = run(
+        disposition="exclude", keep_block_ids=[], drop_block_ids=["b001..b004"], knowledge_units=[]
+    )
+    assert excluded.keep_block_ids == []
+    assert payload["keep_block_ids"] == ["b001..b004!drop"]
+    for drops in (["b005"], ["b002", "b002"], ["b003"], ["b001..b004"]):
+        with pytest.raises(ValueError):
+            run(drop_block_ids=drops)
+    for keep in (["b001..b003!drop"], ["b001..b004!drop", "b003"], ["b001..b004"], ["b003"]):
+        with pytest.raises(ValueError):
+            run(keep_block_ids=keep)
+    del blocks["b004"]
+    with pytest.raises(ValueError):
+        run()
+
+
+def test_correction_template_restricts_compact_marker_to_xiaobot_retry():
+    from ai_management.model_cleaning import PromptRequest, build_prompt_messages
+
+    for code in ("xiaobot_post", "zsxq_post", "wechat_public_account_cognition"):
+        req = PromptRequest(code, "item", "a" * 64, "测试", {"b001": "内容", "b002": "内容"})
+        assert "!drop" not in build_prompt_messages(req)[0]["content"]
+        prompt = build_prompt_messages(req, repair_hint="证据纠正")[0]["content"]
+        assert ("b001..b002!drop" in prompt) == (code == "xiaobot_post")
+
+
+def test_retry_example_uses_actual_bounds_without_conflicting_flat_list():
+    import json
+
+    from ai_management.model_cleaning import PromptRequest, build_prompt_messages
+
+    req = PromptRequest(
+        "xiaobot_post", "item", "a" * 64, "测试", {f"b{i:04d}": "内容" for i in range(7, 95)}
+    )
+    text = build_prompt_messages(req, repair_hint="核对证据")[0]["content"]
+    assert text.count("返回格式示例：") == 1
+    example = json.loads(text.split("返回格式示例：")[-1])
+    assert example["keep_block_ids"] == ["b0007..b0094!drop"]
+    assert set(example["knowledge_units"][0]["source_block_ids"]).issubset(req.blocks)
+    assert "不写阿拉伯数字" in text

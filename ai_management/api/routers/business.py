@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...cache import cache
+from ...chat_stream import ChatStreamingResponse, StreamControl, reserve_chat
 from ...config import get_settings
 from ...conversations import (
     delete_user_conversation,
@@ -57,17 +58,23 @@ def business_chat(
     raw_user_id: str = Depends(require_user_id),
     user_display_name: str = Depends(optional_user_name),
     session: Session = Depends(get_session),
+    _admission: None = Depends(reserve_chat),
 ) -> StreamingResponse:
-    stream = prepare_business_chat(
-        session,
-        user_id=raw_user_id,
-        user_hash=user_hash(raw_user_id),
-        query=payload.query,
-        conversation_id=payload.conversation_id,
-        request_id=request.state.request_id,
-        user_display_name=user_display_name,
+    control = StreamControl()
+    with request.app.state.chat_admission.prepare_business(request.state.chat_deadline):
+        stream = prepare_business_chat(
+            session,
+            control=control,
+            user_id=raw_user_id,
+            user_hash=user_hash(raw_user_id),
+            query=payload.query,
+            conversation_id=payload.conversation_id,
+            request_id=request.state.request_id,
+            user_display_name=user_display_name,
+        )
+    return ChatStreamingResponse(
+        stream, control, media_type="text/event-stream", headers=SSE_HEADERS
     )
-    return StreamingResponse(stream, media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @router.post("/chat/{task_id}/stop")

@@ -33,7 +33,7 @@ from knowledge_cleaner.sources import (
 
 from .activity_cleaning import ActivityCleaningStrategy
 from .cache import cache
-from .cleaning_operations import acceptance_run_limit
+from .cleaning_operations import MODEL_DISPATCH_ERRORS, acceptance_run_limit
 from .config import get_settings
 from .db import SessionLocal, get_session
 from .errors import ServiceError
@@ -103,6 +103,19 @@ def _reject_disabled_course_write(*, strategy_code: str, knowledge_base_code: st
             409,
             False,
         )
+
+
+def active_batch_model_task(batch_id):
+    """Match the provider work that owns a batch while uploading, polling or repairing."""
+    return (
+        select(ModelCleaningTask.id)
+        .where(
+            ModelCleaningTask.batch_id == batch_id,
+            ModelCleaningTask.mode == "batch",
+            ModelCleaningTask.status.in_(("batch_uploading", "batch_running", "validating")),
+        )
+        .exists()
+    )
 
 
 def is_batch_active(session: Session, batch: CleaningBatch) -> bool:
@@ -2079,7 +2092,10 @@ def _summarize_file(file_row: CleaningFile) -> dict[str, Any]:
         + status_counts["review_required"]
         + status_counts["failed"]
     )
-    if item_total == 0:
+    if file_row.stage == "source_deleted" and file_row.dedupe_released_at is not None:
+        # Keep item history for audits. It cannot override an explicit deletion.
+        outcome = "excluded"
+    elif item_total == 0:
         outcome = (
             file_row.outcome
             if file_row.outcome and file_row.outcome != "pending"
@@ -2151,6 +2167,22 @@ def _summarize_file(file_row: CleaningFile) -> dict[str, Any]:
 
 
 def _serialize_model_task(task: ModelCleaningTask) -> dict[str, Any]:
+    # Internal recovery receipts do not extend the public status contract.
+    counts = dict(task.result_counts or {})
+    projected = counts.pop("_batch_projected", False)
+    for key in ("_repair_resume", "_previous_terminal_ids", "batch_resume_attempts"):
+        counts.pop(key, None)
+    for prefix in ("batch_artifact", "repair_batch_artifact"):
+        if projected:
+            for suffix in ("s", "s_complete", "_count"):
+                counts.pop(prefix + suffix, None)
+        elif isinstance(counts.get(prefix + "s"), dict):
+            counts[prefix + "s"] = {
+                k: {field: value for field, value in shard.items() if field != "custom_ids_sha256"}
+                if isinstance(shard, dict)
+                else shard
+                for k, shard in counts[prefix + "s"].items()
+            }
     return {
         "task_id": task.id,
         "mode": task.mode,
@@ -2168,7 +2200,7 @@ def _serialize_model_task(task: ModelCleaningTask) -> dict[str, Any]:
         "price_valid_until": task.price_valid_until,
         "approved_at": task.approved_at,
         "provider_batch_ids": get_provider_batch_ids(task),
-        "result_counts": task.result_counts or {},
+        "result_counts": counts,
         "actual_usage": task.actual_usage or {},
         "cleanup_status": task.cleanup_status,
         "last_error": task.last_error,
@@ -2836,6 +2868,46 @@ def get_cleaning_item(
     return payload
 
 
+def lock_live_source(session: Session, file_id: str, *, skip_locked: bool = False) -> bool:
+    """Serialize a claim with whole-source deletion until the claim is committed."""
+    return (
+        session.scalar(
+            select(CleaningFile.id)
+            .where(CleaningFile.id == file_id, CleaningFile.dedupe_released_at.is_(None))
+            .with_for_update(skip_locked=skip_locked)
+        )
+        is not None
+    )
+
+
+def _check_source_action(file_row: CleaningFile, items: Iterable[CleaningDocument] = ()) -> None:
+    if file_row.dedupe_released_at is not None:
+        raise ServiceError("VALIDATION_ERROR", "该来源已释放，不能重新发布", 409, False)
+    if any(item.error_code in MODEL_DISPATCH_ERRORS for item in items):
+        raise ServiceError("VALIDATION_ERROR", "模型请求未完成，不能跳过清洗直接发布", 409, False)
+
+
+def require_retry_source(session: Session, file_id: str) -> None:
+    # Batch admission holds the capacity lock. A simultaneous delete can own
+    # the source first and need the batch next. Do not wait in reverse order.
+    if not lock_live_source(session, file_id, skip_locked=True):
+        raise ServiceError("CONFLICT", "该来源已释放或正在处理，请刷新后重试", 409, True)
+
+
+def _guard_publication_retry(
+    session: Session, source: CleaningFile, items: list[CleaningDocument]
+) -> None:
+    _check_source_action(source, items)
+    if any(
+        (item.error_code or "").startswith("MODEL_") or item.remote_deleted_at is not None
+        for item in items
+    ):
+        raise ServiceError(
+            "VALIDATION_ERROR", "模型未清洗完成或条目已删除，不能直接重试发布", 409, False
+        )
+    require_retry_source(session, source.id)
+
+
 @router.post("/cleaning-batches/{batch_id}/files/{file_id}/retry")
 def retry_cleaning_file(
     batch_id: str,
@@ -2844,7 +2916,10 @@ def retry_cleaning_file(
 ) -> dict[str, Any]:
     _assert_reopen_capacity(session, batch_id)
     row = session.scalar(
-        select(CleaningFile).where(
+        select(CleaningFile)
+        .options(selectinload(CleaningFile.documents))
+        .execution_options(populate_existing=True)
+        .where(
             CleaningFile.id == file_id,
             CleaningFile.batch_id == batch_id,
         )
@@ -2853,6 +2928,7 @@ def retry_cleaning_file(
         raise ServiceError("VALIDATION_ERROR", "清洗文件不存在", 404, False)
     review_required_documents = [item for item in row.documents if item.status == "review_required"]
     retryable_documents = [item for item in row.documents if item.status in ITEM_RETRYABLE_STATUSES]
+    _guard_publication_retry(session, row, retryable_documents)
     if (
         review_required_documents
         and not retryable_documents
@@ -2904,6 +2980,8 @@ def retry_cleaning_item(
     _assert_reopen_capacity(session, batch_id)
     row = session.scalar(
         select(CleaningDocument)
+        .options(selectinload(CleaningDocument.file))
+        .execution_options(populate_existing=True)
         .join(CleaningFile, CleaningDocument.file_id == CleaningFile.id)
         .where(
             CleaningDocument.id == item_id,
@@ -2913,6 +2991,7 @@ def retry_cleaning_item(
     )
     if row is None:
         raise ServiceError("VALIDATION_ERROR", "清洗条目不存在", 404, False)
+    _guard_publication_retry(session, row.file, [row])
     if row.status not in ITEM_RETRYABLE_STATUSES:
         raise ServiceError(
             "VALIDATION_ERROR", "只有失败条目可以重试；待复核条目请先执行人工复核", 409, False
@@ -2965,6 +3044,8 @@ def retry_model_contract_item(
     batch = session.get(CleaningBatch, batch_id)
     if task is None or document is None or batch is None:
         raise ValueError("模型重试目标不存在")
+    if document.file.dedupe_released_at is not None:
+        raise ValueError("该来源已释放，不能重新清洗")
     _reject_disabled_course_write(
         strategy_code=batch.strategy_code,
         knowledge_base_code=batch.knowledge_base_code,
@@ -3089,6 +3170,10 @@ def review_cleaning_item(
     )
     if row is None:
         raise ServiceError("VALIDATION_ERROR", "清洗条目不存在", 404, False)
+    # A partial document deletion can release deduplication while other
+    # items are awaiting exclusion. Only publication requires a live source.
+    if action != "exclude" or row.file.stage == "source_deleted":
+        _check_source_action(row.file, (row,))
     review_request_sha256 = hashlib.sha256(
         json.dumps(
             {

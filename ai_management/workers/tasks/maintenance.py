@@ -5,13 +5,12 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import delete, select, update
-from sqlalchemy.orm import selectinload
+from sqlalchemy import String, cast, delete, select, update
 
 from knowledge_cleaner.dify import DifyKnowledgeClient
 
 from ...cache import cache
-from ...cleaning import maintain_conversion_markdown_artifacts
+from ...cleaning import active_batch_model_task, maintain_conversion_markdown_artifacts
 from ...cleaning_operations import mark_business_applied
 from ...config import get_settings
 from ...context import messages_after_summary
@@ -41,8 +40,12 @@ from ...models import (
 )
 from ...services.admin_settings import get_history_retention_days
 from ...services.bailian_cleanup import (
+    capture_cancelled_receipts,
+    cleanup_batch_ids,
     clear_successful_bailian_file_tasks,
     ensure_bailian_cleanup_tasks,
+    pending_batch_receipts,
+    unresolved_batch_receipts,
 )
 from ...services.observability.events import record_event, safe_exception_message
 from ..celery_app import celery_app
@@ -64,49 +67,67 @@ _EXTERNAL_DELETION_MAX_AUTO_ATTEMPTS = 3
 
 
 def _cleanup_model_review_artifacts() -> dict[str, int]:
-    root = (settings.audit_root / "model-review").resolve()
-    if not root.is_dir():
+    from .model_cleaning import _review_artifact_lock_key
+
+    root = settings.audit_root.resolve() / "model-review"
+    if root.is_symlink() or not root.is_dir():
         return {"deleted": 0, "bytes": 0}
     cutoff = datetime.now(timezone.utc) - timedelta(days=settings.model_review_retention_days)
     with SessionLocal() as session:
-        active = {
-            str(item.id)
-            for item in session.scalars(
+        active = set(
+            session.scalars(
                 select(CleaningDocument.id).where(CleaningDocument.status == "review_required")
             )
-        }
-    candidates: list[tuple[Path, int, bool]] = []
-    for path in root.iterdir():
-        if not path.is_file():
-            continue
+        )
+    candidates = []
+    total = deleted = 0
+    for path in root.glob("*.json"):
         try:
+            if path.is_symlink() or not path.is_file():
+                continue
             stat = path.stat()
-            data = json.loads(path.read_text(encoding="utf-8"))
-            ids = {
-                str(entry.get("document_id"))
-                for entry in data.get("entries", [])
-                if isinstance(entry, dict)
-            }
-            protected = bool(ids & active)
-            candidates.append((path, stat.st_size, protected))
-            if not protected and datetime.fromtimestamp(stat.st_mtime, timezone.utc) < cutoff:
-                path.unlink()
-        except (OSError, ValueError, UnicodeError):
-            logger.warning("model review artifact skipped due to invalid or inaccessible content")
-    remaining = [(p, size, protected) for p, size, protected in candidates if p.exists()]
-    total = sum(size for _, size, _ in remaining)
-    for path, size, protected in sorted(remaining, key=lambda item: item[0].stat().st_mtime):
-        if total <= settings.model_review_max_bytes or protected:
-            continue
+            if stat.st_size > 16 * 1024 * 1024:
+                logger.warning("oversize model review artifact retained")
+                continue
+            data = json.loads(path.read_bytes())
+            entries = data.get("entries") if isinstance(data, dict) else None
+            if (
+                not isinstance(entries, list)
+                or not entries
+                or not all(
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("document_id"), str)
+                    and entry["document_id"]
+                    for entry in entries
+                )
+            ):
+                continue
+            total += stat.st_size
+            if not any(entry["document_id"] in active for entry in entries):
+                candidates.append((stat.st_mtime_ns, path, stat))
+        except (OSError, ValueError, RecursionError):
+            logger.warning("invalid or inaccessible model review artifact retained")
+    for _, path, previous in sorted(candidates):
+        if previous.st_mtime >= cutoff.timestamp() and total <= settings.model_review_max_bytes:
+            break
         try:
-            path.unlink()
-            total -= size
+            # The writer can atomically replace a file while the cleanup job scans the folder.
+            with cache.lock(_review_artifact_lock_key(path), ttl=120) as acquired:
+                if not acquired or path.is_symlink():
+                    continue
+                current = path.stat()
+                if (previous.st_ino, previous.st_mtime_ns, previous.st_size) != (
+                    current.st_ino,
+                    current.st_mtime_ns,
+                    current.st_size,
+                ):
+                    continue
+                path.unlink()
+                total -= previous.st_size
+                deleted += 1
         except OSError:
             logger.warning("model review artifact quota cleanup skipped")
-    return {
-        "deleted": len(candidates) - len([item for item in remaining if item[0].exists()]),
-        "bytes": total,
-    }
+    return {"deleted": deleted, "bytes": total}
 
 
 @celery_app.task(name="ai_management.cleanup_tool_conversations")
@@ -213,6 +234,92 @@ def _model_task_cleanup_file_ids(task: ModelCleaningTask) -> set[str]:
     return file_ids
 
 
+def _has_provider_refs():
+    # JSON (not JSONB) has no equality operator in PostgreSQL.
+    return (
+        ModelCleaningTask.provider_batch_id.is_not(None)
+        | cast(ModelCleaningTask.provider_batch_ids, String).not_in(("[]", "null"))
+        | cast(ModelCleaningTask.provider_input_file_ids, String).not_in(("[]", "null"))
+        | cast(ModelCleaningTask.provider_output_file_ids, String).not_in(("[]", "null"))
+        | cast(ModelCleaningTask.provider_error_file_ids, String).not_in(("[]", "null"))
+        | cast(ModelCleaningTask.result_counts["provider_terminal_batches"], String).not_in(
+            ("{}", "null")
+        )
+    )
+
+
+def _cleanup_permitted():
+    owner = ModelCleaningTask
+    return (
+        (
+            owner.status.in_(("completed", "cancelled", "failed"))
+            | ((owner.status == "awaiting_approval") & (owner.cleanup_status == "pending_retry"))
+        )
+        & ((owner.lease_token.is_(None)) | (owner.lease_expires_at <= datetime.now(timezone.utc)))
+        & (owner.cleanup_status != "manual_intervention_required")
+        & ~unresolved_batch_receipts(owner)
+    )
+
+
+def _cleanup_owner(session, item: ExternalDeletionTask) -> tuple[bool, ModelCleaningTask | None]:
+    if item.kind not in ("bailian_batch", "bailian_file"):
+        return True, None
+    owner_id = (item.payload or {}).get("model_task_id")
+    if not owner_id:
+        return True, None
+    row = session.scalar(
+        select(ModelCleaningTask)
+        .where(ModelCleaningTask.id == owner_id, _cleanup_permitted())
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        # A locked, validating or still submitting owner is not an orphan.
+        return session.scalar(
+            select(ModelCleaningTask.id).where(ModelCleaningTask.id == owner_id)
+        ) is None, None
+    # The eligibility query excluded live leases and this row is locked.
+    # Retire an expired admin claim so the settled owner can age out.
+    if row.status == "cancelled" and row.lease_expires_at is not None:
+        row.lease_token = None
+        row.lease_expires_at = None
+    return True, row
+
+
+def _remaining_provider_batches(session, owner, item, file_ids: set[str]) -> bool:
+    """A shared input must survive until every owning batch has become terminal."""
+    remaining = sorted(set(cleanup_batch_ids(owner)) - {item.external_id})
+    owner.provider_batch_ids = remaining
+    owner.provider_batch_id = remaining[0] if remaining else None
+    if not remaining:
+        return False
+    ensure_bailian_cleanup_tasks(
+        session,
+        owner,
+        provider_batch_ids=remaining,
+        provider_file_ids=file_ids,
+        include_file_tasks=False,
+    )
+    return True
+
+
+def _settle_provider_cleanup(session, owner: ModelCleaningTask) -> None:
+    session.flush()
+    pending = session.scalar(
+        select(ExternalDeletionTask.id)
+        .where(
+            ExternalDeletionTask.kind.in_(("bailian_batch", "bailian_file")),
+            ExternalDeletionTask.payload["model_task_id"].as_string() == owner.id,
+        )
+        .limit(1)
+    )
+    owner.cleanup_status = "pending_retry" if pending or cleanup_batch_ids(owner) else "completed"
+    if owner.cleanup_status == "completed":
+        owner.provider_input_file_ids = []
+        owner.provider_output_file_ids = []
+        owner.provider_error_file_ids = []
+
+
 def _reconcile_model_cleanup_work(session) -> None:
     """Rebuild missing exact Bailian cleanup work after a local crash."""
 
@@ -220,17 +327,46 @@ def _reconcile_model_cleanup_work(session) -> None:
         session.scalars(
             select(ModelCleaningTask)
             .where(
-                ModelCleaningTask.status.in_(("cancelled", "completed", "validating")),
-                ModelCleaningTask.cleanup_status != "completed",
+                _cleanup_permitted(),
+                (
+                    ((ModelCleaningTask.cleanup_status != "completed") & _has_provider_refs())
+                    | (
+                        (ModelCleaningTask.status == "cancelled")
+                        & (ModelCleaningTask.mode == "batch")
+                        & pending_batch_receipts(ModelCleaningTask).exists()
+                    )
+                ),
             )
             .order_by(ModelCleaningTask.updated_at, ModelCleaningTask.id)
             .limit(_EXTERNAL_DELETION_FETCH_LIMIT)
+            .with_for_update(skip_locked=True)
         )
     )
     for task in tasks:
-        provider_batch_ids = get_provider_batch_ids(task)
+        new_receipts = (
+            task.status == "cancelled"
+            and task.mode == "batch"
+            and session.scalar(select(pending_batch_receipts(task).exists()))
+        )
+        if new_receipts and not capture_cancelled_receipts(session, task):
+            continue
+        provider_batch_ids = cleanup_batch_ids(task)
         file_ids = _model_task_cleanup_file_ids(task)
         if not provider_batch_ids and not file_ids:
+            continue
+        if (
+            not new_receipts
+            and not provider_batch_ids
+            and session.scalar(
+                select(ExternalDeletionTask.id)
+                .where(
+                    ExternalDeletionTask.kind.in_(("bailian_file", "bailian_batch")),
+                    ExternalDeletionTask.payload["model_task_id"].as_string() == task.id,
+                )
+                .limit(1)
+            )
+        ):
+            # A terminal batch has handed its exact remaining resources to the retry queue.
             continue
         ensure_bailian_cleanup_tasks(
             session,
@@ -246,7 +382,17 @@ def _select_fair_external_deletion_tasks(session) -> list[ExternalDeletionTask]:
     candidates = list(
         session.scalars(
             select(ExternalDeletionTask)
-            .where(ExternalDeletionTask.next_attempt_at <= datetime.now(timezone.utc))
+            .where(
+                ExternalDeletionTask.next_attempt_at <= datetime.now(timezone.utc),
+                ~ExternalDeletionTask.kind.in_(("bailian_batch", "bailian_file"))
+                | ~select(ModelCleaningTask.id)
+                .where(
+                    ModelCleaningTask.id
+                    == ExternalDeletionTask.payload["model_task_id"].as_string(),
+                    ~_cleanup_permitted(),
+                )
+                .exists(),
+            )
             .order_by(
                 ExternalDeletionTask.next_attempt_at,
                 ExternalDeletionTask.id,
@@ -415,6 +561,8 @@ def _reconcile_cleaning_pipeline() -> dict[str, int]:
                 .where(
                     CleaningDocument.status == "model_processing",
                     CleaningDocument.updated_at <= processing_cutoff,
+                    # Batch polling and recovery have their own task-level watchdog.
+                    ~active_batch_model_task(CleaningFile.batch_id),
                 )
                 .limit(500)
             )
@@ -627,102 +775,122 @@ def _queue_deletion(
 
 
 def _cleanup_history() -> None:
-    inactive_ids: list[str] = []
-    active_with_old: list[str] = []
-    skipped_ids: list[str] = []
     with SessionLocal() as session:
-        retention_days = get_history_retention_days(session)
-        cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
-        inactive_ids = list(
-            session.scalars(
-                select(BusinessConversation.id).where(BusinessConversation.last_active_at <= cutoff)
-            )
-        )
-        active_with_old = list(
-            session.scalars(
-                select(BusinessConversation.id)
-                .join(BusinessMessage)
-                .where(
-                    BusinessConversation.last_active_at > cutoff,
-                    BusinessMessage.created_at <= cutoff,
+        cutoff = datetime.now(timezone.utc) - timedelta(days=get_history_retention_days(session))
+        candidates = session.scalars(
+            select(BusinessConversation.id).where(
+                (BusinessConversation.last_active_at <= cutoff)
+                | BusinessConversation.messages.any(BusinessMessage.created_at <= cutoff)
+                | BusinessConversation.segments.any(
+                    BusinessConversationSegment.last_message_at <= cutoff
                 )
-                .distinct()
             )
-        )
+        ).all()
 
-    for conversation_id in active_with_old:
+    for conversation_id in candidates:
         with cache.lock(f"ai:conversation-lock:{conversation_id}", ttl=600) as acquired:
             if not acquired:
                 continue
-            summary_ok = False
-            try:
-                summary_ok = _summarize_sync(conversation_id)
-            except Exception:
-                logger.exception("final summary before retention cleanup failed")
-            if not summary_ok:
-                with SessionLocal() as session:
-                    conversation = session.get(BusinessConversation, conversation_id)
-                    if conversation:
-                        conversation.summary_gap = True
-                        session.commit()
-                continue
-            with SessionLocal() as session:
-                conversation = session.get(BusinessConversation, conversation_id)
-                if conversation is None:
+            with cache.lock(f"ai:summary-lock:{conversation_id}", ttl=900) as summary_lock:
+                if not summary_lock:
                     continue
-                remaining_old = any(
-                    _utc(message.created_at) <= cutoff
-                    for message in messages_after_summary(session, conversation, limit=1)
-                )
-                if remaining_old:
-                    conversation.summary_gap = True
-                    session.commit()
-                    continue
-                session.execute(
-                    delete(BusinessMessage).where(
-                        BusinessMessage.conversation_id == conversation_id,
-                        BusinessMessage.created_at <= cutoff,
+                if not _expire_covered_history(conversation_id, cutoff):
+                    record_event(
+                        level="WARNING",
+                        category="task",
+                        component="maintenance",
+                        event_code="SUMMARY_RETENTION_DEFERRED",
+                        status="skipped",
+                        message="摘要覆盖尚未确认，已保留历史和远端会话关联",
+                        resource_type="conversation",
+                        resource_id=conversation_id,
                     )
-                )
-                session.commit()
+
+
+def _expire_covered_history(conversation_id: str, cutoff: datetime) -> bool:
+    """One summary batch per pass. Check coverage under both locks before any deletion."""
+    old = (BusinessMessage.conversation_id == conversation_id) & (
+        BusinessMessage.created_at <= cutoff
+    )
+    with SessionLocal() as session:
+        row = session.get(BusinessConversation, conversation_id)
+        if row is None:
+            return True
+        if session.scalar(
+            select(BusinessMessage.id)
+            .where(old, BusinessMessage.status.not_in(("completed", "stopped")))
+            .limit(1)
+        ):
+            row.summary_gap = True
+            session.commit()
+            return False
+        needs_summary = any(
+            _utc(message.created_at) <= cutoff
+            for message in messages_after_summary(session, row, limit=1)
+        )
+
+    ok = True
+    if needs_summary:
+        try:
+            ok = _summarize_sync(conversation_id)
+        except Exception:
+            ok = False
+            logger.warning("summary failed before retention cleanup")
 
     with SessionLocal() as session:
-        for conversation_id in inactive_ids:
-            conversation = session.scalar(
-                select(BusinessConversation)
-                .where(BusinessConversation.id == conversation_id)
-                .options(selectinload(BusinessConversation.segments))
-            )
-            if conversation is None:
-                continue
-            with cache.lock(f"ai:conversation-lock:{conversation.id}", ttl=600) as acquired:
-                if not acquired:
-                    skipped_ids.append(conversation.id)
-                    continue
-                for segment in conversation.segments:
-                    _queue_deletion(
-                        session,
-                        external_id=segment.dify_conversation_id,
-                        anonymous_user=segment.dify_user,
+        row = session.get(BusinessConversation, conversation_id, with_for_update=True)
+        if row is None:
+            return True
+        old_id = session.scalar(select(BusinessMessage.id).where(old).limit(1))
+        if (
+            not ok
+            or row.summary_gap
+            or (
+                old_id
+                and (
+                    not (row.summary or "").strip()
+                    or not row.summary_through_message_id
+                    or any(
+                        _utc(message.created_at) <= cutoff
+                        for message in messages_after_summary(session, row, limit=1)
                     )
-                session.delete(conversation)
-
-        expired_query = select(BusinessConversationSegment).where(
-            BusinessConversationSegment.last_message_at <= cutoff
-        )
-        if skipped_ids:
-            expired_query = expired_query.where(
-                BusinessConversationSegment.conversation_id.not_in(skipped_ids)
+                )
             )
-        expired_segments = list(session.scalars(expired_query))
-        for segment in expired_segments:
+        ):
+            row.summary_gap = True
+            session.commit()
+            return False
+        # Re-read liveness and segment references after the potentially slow summary call.
+        recent = (BusinessMessage.conversation_id == conversation_id) & (
+            BusinessMessage.created_at > cutoff
+        )
+        inactive = _utc(row.last_active_at) <= cutoff and not session.scalar(
+            select(BusinessMessage.id).where(recent).limit(1)
+        )
+        segments = list(
+            session.scalars(
+                select(BusinessConversationSegment).where(
+                    BusinessConversationSegment.conversation_id == conversation_id,
+                )
+            )
+        )
+        for segment in segments:
+            if _utc(segment.last_message_at) > cutoff or session.scalar(
+                select(BusinessMessage.id)
+                .where(recent, BusinessMessage.segment_id == segment.id)
+                .limit(1)
+            ):
+                inactive = False
+                continue
             _queue_deletion(
-                session,
-                external_id=segment.dify_conversation_id,
-                anonymous_user=segment.dify_user,
+                session, external_id=segment.dify_conversation_id, anonymous_user=segment.dify_user
             )
             session.delete(segment)
+        session.execute(delete(BusinessMessage).where(old))
+        if inactive:
+            session.delete(row)
         session.commit()
+    return True
 
 
 def _delete_dify_business_conversation(task: ExternalDeletionTask) -> None:
@@ -732,7 +900,9 @@ def _delete_dify_business_conversation(task: ExternalDeletionTask) -> None:
     client.delete_conversation(task.external_id, str(task.payload.get("user") or ""))
 
 
-@celery_app.task(bind=True, name="ai_management.delete_dify_business_conversation", max_retries=None)
+@celery_app.task(
+    bind=True, name="ai_management.delete_dify_business_conversation", max_retries=None
+)
 def delete_dify_business_conversation(self, external_id: str) -> None:
     with SessionLocal() as session:
         task = session.scalar(
@@ -767,6 +937,26 @@ def _retry_external_deletions() -> None:
         tasks = _select_fair_external_deletion_tasks(session)
         for task in tasks:
             try:
+                allowed, owner = _cleanup_owner(session, task)
+                if not allowed:
+                    continue
+                if task.kind in ("bailian_batch", "bailian_file"):
+                    current = session.scalar(
+                        select(ExternalDeletionTask)
+                        .where(
+                            ExternalDeletionTask.id == task.id,
+                            ExternalDeletionTask.next_attempt_at <= datetime.now(timezone.utc),
+                        )
+                        .with_for_update(skip_locked=True)
+                        .execution_options(populate_existing=True)
+                    )
+                    if (
+                        current is None
+                        or (current.payload or {}).get("state") == "manual_intervention_required"
+                    ):
+                        continue
+                    if task.kind == "bailian_file" and owner and cleanup_batch_ids(owner):
+                        continue
                 if task.kind == "dify_conversation":
                     current = session.scalar(
                         select(ExternalDeletionTask)
@@ -835,7 +1025,7 @@ def _retry_external_deletions() -> None:
                     )
                     try:
                         cancelled = model_client.cancel_batch(task.external_id)
-                        provider_status = str(cancelled.get("status") or "cancelled")
+                        provider_status = str(cancelled.get("status") or "unknown")
                         returned_file_ids = {
                             str(cancelled.get(field) or "")
                             for field in ("output_file_id", "error_file_id")
@@ -847,12 +1037,20 @@ def _retry_external_deletions() -> None:
                             if file_id
                         )
                         if provider_status not in {"completed", "failed", "expired", "cancelled"}:
+                            task.payload = {
+                                **(task.payload or {}),
+                                "file_ids": sorted(returned_file_ids),
+                            }
                             _record_external_deletion_failure(
                                 task,
                                 f"供应商 Batch 取消仍处于 {provider_status}，等待下一次终态查询",
                                 delay=timedelta(minutes=10),
                             )
                             continue
+                        if owner and _remaining_provider_batches(
+                            session, owner, task, returned_file_ids
+                        ):
+                            returned_file_ids.clear()
                         deleted_file_ids: set[str] = set()
                         for file_id in sorted(returned_file_ids):
                             try:
@@ -869,6 +1067,8 @@ def _retry_external_deletions() -> None:
                     finally:
                         model_client.close()
                 session.delete(task)
+                if owner:
+                    _settle_provider_cleanup(session, owner)
             except Exception as exc:
                 _record_external_deletion_failure(
                     task,
@@ -928,6 +1128,136 @@ def _flush_clicks_locked() -> None:
         cache.mark_click_counter_flushed(day_text, course_id, version)
 
 
+def _expire_cleaning_sources(
+    session, now: datetime, failed_cutoff: datetime, status_cutoff: datetime
+) -> set[str]:
+    """Remove terminal source bytes independently of remote publication and review records."""
+    root = settings.upload_root.resolve()
+    immediate = CleaningFile.status.in_(("succeeded", "excluded"))
+    due = (CleaningFile.source_expires_at <= now) | (
+        CleaningFile.source_expires_at.is_(None)
+        & (
+            ((CleaningFile.status == "failed") & (CleaningFile.updated_at <= failed_cutoff))
+            | (CleaningFile.updated_at <= status_cutoff)
+        )
+    )
+    ready = (
+        select(CleaningFile)
+        .where(
+            CleaningFile.source_deleted_at.is_(None),
+            CleaningFile.lease_token.is_(None),
+            CleaningFile.lease_expires_at.is_(None),
+            immediate | (CleaningFile.status.in_(("failed", "mixed", "review_required")) & due),
+        )
+        .order_by(CleaningFile.id)
+        .with_for_update(skip_locked=True)
+    )
+    last_id = ""
+    changed = set()
+    while rows := session.scalars(ready.where(CleaningFile.id > last_id).limit(200)).all():
+        last_id = rows[-1].id
+        for row in rows:
+            directory = root / row.batch_id
+            path = directory / row.storage_filename
+            try:
+                if (
+                    not row.storage_filename
+                    or directory.parent != root
+                    or directory.resolve() != directory
+                    or path.parent != directory
+                    or path.resolve() != path
+                    or path.is_symlink()
+                ):
+                    logger.warning("unsafe upload path retained")
+                    continue
+                path.unlink(missing_ok=True)
+                row.source_deleted_at = now
+                changed.add(row.batch_id)
+            except (OSError, RuntimeError):
+                logger.warning("terminal upload retained for later cleanup")
+        session.flush()
+    return changed
+
+
+def _expire_settled_batches(session, status_cutoff: datetime) -> set[str]:
+    """Only expire fully settled local records. Source expiry never releases deduplication."""
+    unfinished_file = (
+        CleaningFile.status.not_in(("excluded", "succeeded", "failed", "mixed"))
+        | CleaningFile.source_deleted_at.is_(None)
+        | CleaningFile.lease_token.is_not(None)
+        | CleaningFile.lease_expires_at.is_not(None)
+        | (
+            CleaningFile.source_delete_requested_at.is_not(None)
+            & CleaningFile.dedupe_released_at.is_(None)
+        )
+        | CleaningFile.documents.any(
+            CleaningDocument.status.not_in(("succeeded", "failed", "excluded"))
+            | (
+                CleaningDocument.dify_document_id.is_not(None)
+                & CleaningDocument.remote_deleted_at.is_(None)
+            )
+        )
+        | CleaningFile.publication_shards.any(
+            DifyPublicationShard.status.not_in(("succeeded", "failed", "excluded"))
+            | (
+                DifyPublicationShard.dify_document_id.is_not(None)
+                & DifyPublicationShard.remote_deleted_at.is_(None)
+            )
+        )
+    )
+    unfinished_op = (
+        select(CleaningOperation.id)
+        .where(
+            CleaningOperation.batch_id == CleaningBatch.id,
+            CleaningOperation.state.in_(("prepared", "sending", "unknown"))
+            | (CleaningOperation.cost_state == "held")
+            | (CleaningOperation.resolution == "publication_cleanup_pending"),
+        )
+        .exists()
+    )
+    expired = (
+        select(CleaningBatch.id)
+        .where(
+            CleaningBatch.status.in_(("completed", "failed", "review_required", "mixed")),
+            CleaningBatch.updated_at <= status_cutoff,
+            ~CleaningBatch.files.any(unfinished_file),
+            ~CleaningBatch.model_tasks.any(
+                ModelCleaningTask.status.not_in(("completed", "failed", "cancelled"))
+                | ModelCleaningTask.lease_token.is_not(None)
+                | ModelCleaningTask.lease_expires_at.is_not(None)
+                | ModelCleaningTask.cleanup_status.not_in(("completed", "not_started"))
+                | ((ModelCleaningTask.cleanup_status != "completed") & _has_provider_refs())
+            ),
+            ~unfinished_op,
+        )
+        .order_by(CleaningBatch.id)
+        .with_for_update(skip_locked=True)
+    )
+    changed = set()
+    while ids := session.scalars(expired.limit(100)).all():
+        files = select(CleaningFile.id).where(CleaningFile.batch_id.in_(ids))
+        # Do not load full audit bodies or shard markdown via ORM delete cascades.
+        for model in (CleaningDocument, DifyPublicationShard):
+            session.execute(
+                delete(model)
+                .where(model.file_id.in_(files))
+                .execution_options(synchronize_session=False)
+            )
+        for model in (CleaningFile, ModelCleaningTask):
+            session.execute(
+                delete(model)
+                .where(model.batch_id.in_(ids))
+                .execution_options(synchronize_session=False)
+            )
+        session.execute(
+            delete(CleaningBatch)
+            .where(CleaningBatch.id.in_(ids))
+            .execution_options(synchronize_session=False)
+        )
+        changed.update(ids)
+    return changed
+
+
 def _cleanup_files_and_stale_tasks() -> None:
     now = datetime.now(timezone.utc)
     failed_cutoff = now - timedelta(hours=settings.failed_file_retention_hours)
@@ -938,8 +1268,6 @@ def _cleanup_files_and_stale_tasks() -> None:
         from ...cleaning import _admission_lock, _assert_reopen_capacity, is_disabled_course_scope
 
         _admission_lock(session)
-        session.execute(select(CleaningBatch).order_by(CleaningBatch.id).with_for_update())
-
         stale = list(
             session.scalars(
                 select(CleaningFile).where(
@@ -1010,34 +1338,13 @@ def _cleanup_files_and_stale_tasks() -> None:
             _refresh_file_state(session, row.id, commit=False)
             _finish_batch(session, row.batch_id)
 
-        expired_failed = list(
-            session.scalars(
-                select(CleaningFile).where(
-                    CleaningFile.status == "failed",
-                    CleaningFile.updated_at <= failed_cutoff,
-                )
-            )
-        )
-        for row in expired_failed:
-            target = settings.upload_root.resolve() / row.batch_id / row.storage_filename
-            target.unlink(missing_ok=True)
-        completed_files = list(
-            session.scalars(select(CleaningFile).where(CleaningFile.status == "succeeded"))
-        )
-        for row in completed_files:
-            target = settings.upload_root.resolve() / row.batch_id / row.storage_filename
-            target.unlink(missing_ok=True)
-        expired_batches = list(
-            session.scalars(
-                select(CleaningBatch).where(
-                    CleaningBatch.status.in_({"completed", "failed", "review_required", "mixed"}),
-                    CleaningBatch.updated_at <= status_cutoff,
-                )
-            )
-        )
-        for batch in expired_batches:
-            session.delete(batch)
+        changed = _expire_cleaning_sources(session, now, failed_cutoff, status_cutoff)
+        changed.update(_expire_settled_batches(session, status_cutoff))
         session.commit()
+    from ...cleaning import cleaning_batch_cache_key
+
+    for batch_id in changed:
+        cache.delete(cleaning_batch_cache_key(batch_id))
     for file_id, original_filename in requeue:
         try:
             if Path(original_filename).suffix.lower() == ".pdf":
@@ -1053,9 +1360,15 @@ def _cleanup_files_and_stale_tasks() -> None:
                     row.error_message = "清洗任务重新入队失败，等待下次维护重试"
                     session.commit()
 
-    for folder in settings.upload_root.resolve().glob("*"):
-        if folder.is_dir() and not any(folder.iterdir()):
+    # Only consider exact batch directories touched by this run.
+    for batch_id in changed:
+        folder = settings.upload_root.resolve() / batch_id
+        if folder.parent != settings.upload_root.resolve() or folder.is_symlink():
+            continue
+        try:
             folder.rmdir()
+        except OSError:
+            pass  # Missing or nonempty directories need no action.
 
 
 def _terminalize_stale_model_tasks() -> None:
@@ -1069,6 +1382,7 @@ def _terminalize_stale_model_tasks() -> None:
     }
     requeue_batch_ids: set[str] = set()
     poll_task_ids: set[str] = set()
+    submit_task_ids: set[str] = set()
     realtime_task_ids: set[str] = set()
     with SessionLocal() as session:
         from ...cleaning import (
@@ -1146,6 +1460,19 @@ def _terminalize_stale_model_tasks() -> None:
                 knowledge_base_code=batch.knowledge_base_code,
             ):
                 _terminalize_disabled_model_task(session, task, batch)
+                continue
+            if (
+                task.mode == "batch"
+                and task.status == "batch_uploading"
+                and (task.result_counts or {}).get("batch_artifacts_complete")
+                and task.approval_fingerprint
+                and task.approval_fingerprint == task.candidate_fingerprint
+            ):
+                if session.scalar(select(unresolved_batch_receipts(task))):
+                    task.last_error = "供应商回执未确认，保留原始任务与预算，等待核对"
+                else:
+                    task.last_error = "分片上传中断，按冻结清单和回执继续提交"
+                    submit_task_ids.add(task.id)
                 continue
             provider_batch_ids = get_provider_batch_ids(task)
             provider_file_ids = {
@@ -1430,6 +1757,11 @@ def _terminalize_stale_model_tasks() -> None:
                     "stale model task requeue failed",
                     extra={"batch_id": batch_id},
                 )
+    if submit_task_ids:
+        from .model_cleaning import submit_batch_model_task
+
+        for task_id in submit_task_ids:
+            submit_batch_model_task.apply_async(args=[task_id], queue="ai_model_batch", countdown=0)
     if poll_task_ids:
         from .model_cleaning import poll_batch_model_task
 

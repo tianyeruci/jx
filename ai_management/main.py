@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from .api.routers.admin import router as admin_router
 from .api.routers.admin_logs import router as admin_logs_router
@@ -16,6 +18,7 @@ from .api.routers.entry import router as entry_router
 from .api.routers.health import router as health_router
 from .api.routers.knowledge_admin import router as knowledge_admin_router
 from .api.routers.tools import router as tools_router
+from .chat_stream import ChatAdmission
 from .cleaning import (
     maintain_conversion_markdown_artifacts,
 )
@@ -89,6 +92,23 @@ async def service_error_handler(
     )
 
 
+async def database_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Logging via the event table would reconnect to a database already known to be down.
+    request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
+    logger.warning(
+        "database temporarily unavailable request_id=%s type=%s", request_id, type(exc).__name__
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "code": "DIFY_UNAVAILABLE",
+            "message": "AI服务暂时不可用，请稍后重试",
+            "request_id": request_id,
+            "retryable": True,
+        },
+    )
+
+
 async def request_id_middleware(request: Request, call_next):
     request.state.request_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
     started = time.monotonic()
@@ -142,7 +162,10 @@ def create_app() -> FastAPI:
         redoc_url=None if get_settings().app_env == "production" else "/redoc",
         openapi_url=None if get_settings().app_env == "production" else "/openapi.json",
     )
+    application.state.chat_admission = ChatAdmission()
     application.add_exception_handler(ServiceError, service_error_handler)
+    application.add_exception_handler(OperationalError, database_error_handler)
+    application.add_exception_handler(PoolTimeout, database_error_handler)
     application.middleware("http")(request_id_middleware)
     for router in (
         business_router,

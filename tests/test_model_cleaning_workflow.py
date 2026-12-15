@@ -173,7 +173,7 @@ def test_content_model_plan_uses_batch_when_enabled_and_threshold_is_met(service
         assert task.batch.status == "awaiting_model_approval"
 
 
-def test_model_daily_budget_stops_batch_and_queues_source_fallback(
+def test_model_daily_budget_stops_batch_without_content_review_or_publication(
     service_db,
     monkeypatch,
 ):
@@ -238,10 +238,11 @@ def test_model_daily_budget_stops_batch_and_queues_source_fallback(
 
     with service_db() as session:
         document = session.get(CleaningDocument, document_id)
-        assert document.status == "review_required"
-        assert document.audit_json["source_markdown_fallback"]["model_output_ignored"] is True
-        assert document.audit_json["source_markdown_fallback"]["review_required"] is True
-        assert document.audit_json["source_markdown_fallback"]["artifact_path"]
+        assert (document.status, document.stage, document.retryable) == ("failed", "failed", False)
+        assert document.error_code == "MODEL_DAILY_BUDGET_EXCEEDED"
+        assert "source_markdown_fallback" not in document.audit_json
+        assert session.get(CleaningFile, document.file_id).status == "failed"
+        assert session.scalar(select(DifyPublicationShard)) is None
         assert (
             session.scalar(select(ModelCleaningTask).where(ModelCleaningTask.batch_id == batch_id))
             is None
@@ -863,6 +864,19 @@ def test_batch_approval_invalidates_cached_batch_status(service_db, monkeypatch)
         cached = get_cleaning_batch(batch.id, session)
         assert cached["model_tasks"][0]["status"] == "awaiting_approval"
 
+        task.cleanup_status = "pending_retry"
+        session.commit()
+        with pytest.raises(knowledge_admin.ServiceError) as busy:
+            knowledge_admin.approve_model_task(
+                kb_code="general",
+                batch_id=batch.id,
+                task_id=task.id,
+                candidate_fingerprint=task.candidate_fingerprint,
+                session=session,
+            )
+        assert busy.value.status_code == 409 and task.status == "awaiting_approval"
+        task.cleanup_status = "completed"
+        session.commit()
         knowledge_admin.approve_model_task(
             kb_code="general",
             batch_id=batch.id,
@@ -1011,7 +1025,8 @@ def test_batch_submit_rejects_changed_candidate_after_approval(
         assert replanned == [replacement.id]
 
 
-def test_batch_submit_recovers_remote_id_when_local_commit_fails(service_db, monkeypatch):
+@pytest.mark.parametrize("restart", [False, True])
+def test_batch_submit_recovers_remote_id_when_local_commit_fails(service_db, monkeypatch, restart):
     from ai_management.workers.tasks import model_cleaning as worker
 
     monkeypatch.setattr(worker.settings, "cleaning_price_version", "test-batch-v1")
@@ -1062,24 +1077,35 @@ def test_batch_submit_recovers_remote_id_when_local_commit_fails(service_db, mon
             estimated_input_tokens=100,
             estimated_output_tokens=100,
         )
+        if restart:
+            task.status = "batch_uploading"
+            task.provider_batch_id = "batch-recovered"
+            task.provider_batch_ids = ["batch-recovered"]
+            task.provider_input_file_ids = ["input-recovered"]
         session.add(task)
         session.commit()
         task_id = task.id
 
     created = False
     scheduled: list[dict] = []
+    attempted = []
 
     class FakeClient:
+        def cancel_batch(self, _batch_id):
+            attempted.append("cancel")
+            return {"status": "cancelling"}
+
+        def delete_file(self, _file_id):
+            attempted.append("delete")
+
         def upload_batch_path(self, _path):
+            attempted.append("upload")
             return "input-recovered"
 
         def create_batch(self, _input_id):
             nonlocal created
             created = True
             return "batch-recovered"
-
-            def delete_file(self, _file_id):
-                return None
 
         def close(self):
             return None
@@ -1117,6 +1143,8 @@ def test_batch_submit_recovers_remote_id_when_local_commit_fails(service_db, mon
         assert task.provider_batch_ids == ["batch-recovered"]
         assert task.provider_input_file_ids == ["input-recovered"]
         assert "恢复远端 ID" in task.last_error
+        assert attempted == ([] if restart else ["upload"])
+        assert created is not restart
 
 
 def test_recover_created_provider_batches_does_not_revive_cancelled_task(service_db):
@@ -1252,6 +1280,7 @@ def test_cancelled_recovered_provider_batch_is_cleaned(service_db):
         def cancel_batch(self, provider_batch_id):
             assert provider_batch_id == "repair-batch-1"
             return {
+                "status": "cancelled",
                 "output_file_id": "repair-output-1",
                 "error_file_id": "repair-error-1",
             }
@@ -2831,7 +2860,9 @@ def test_realtime_post_retries_once(service_db, monkeypatch, first_failure):
         }
 
 
-def test_realtime_contract_repair_applies_extraction_and_answer_check_operations(service_db, monkeypatch):
+def test_realtime_contract_repair_applies_extraction_and_answer_check_operations(
+    service_db, monkeypatch
+):
     from ai_management.workers.tasks import model_cleaning as worker
 
     valid_payload = {
@@ -2885,13 +2916,16 @@ def test_realtime_contract_repair_applies_extraction_and_answer_check_operations
             chunking_json={},
             audit_json={
                 "_realtime_retry_generation": 2,
-                "review_original_error": {"code": "MODEL_CONTRACT_INVALID", "message": "old failure"},
+                "review_original_error": {
+                    "code": "MODEL_CONTRACT_INVALID",
+                    "message": "old failure",
+                },
                 "source_markdown_fallback": {"review_required": True},
                 "model_blocks": {
                     "b0001": "已经有客户基础",
                     "b0002": "销售表达没有形成稳定转化",
                     "b0003": "先验证目标客户的真实需求",
-                }
+                },
             },
             warnings_json=[],
             cleaned_markdown="已经有客户基础。销售表达没有形成稳定转化。先验证目标客户的真实需求。",
@@ -2914,8 +2948,16 @@ def test_realtime_contract_repair_applies_extraction_and_answer_check_operations
     responses = iter([invalid_payload, valid_payload])
 
     def fake_realtime_chat(
-        _client, request, *, model, repair_hint="", session, model_task,
-        generation=0, messages_override=None, **_kwargs
+        _client,
+        request,
+        *,
+        model,
+        repair_hint="",
+        session,
+        model_task,
+        generation=0,
+        messages_override=None,
+        **_kwargs,
     ):
         from ai_management.cleaning_operations import (
             admit_operation,
@@ -2929,7 +2971,8 @@ def test_realtime_contract_repair_applies_extraction_and_answer_check_operations
             assert generation == 10003
             check_input = json.loads(messages_override[1]["content"])
             span_id = next(
-                key for key, value in check_input["source_spans"].items()
+                key
+                for key, value in check_input["source_spans"].items()
                 if value == valid_payload["cases"][0]["reference_advice"][0]
             )
         operation = prepare_operation(
@@ -2957,9 +3000,18 @@ def test_realtime_contract_repair_applies_extraction_and_answer_check_operations
         mark_succeeded(session, operation, actual_cost=Decimal("0"))
         if messages_override is not None:
             assert next(responses, None) is None
-            return {"answers": [{"number": 1, "status": "answered", "span_ids": [span_id],
-                                 "quotes": [check_input["source_spans"][span_id]]}]}, {
-                "input_tokens": 7, "output_tokens": 11,
+            return {
+                "answers": [
+                    {
+                        "number": 1,
+                        "status": "answered",
+                        "span_ids": [span_id],
+                        "quotes": [check_input["source_spans"][span_id]],
+                    }
+                ]
+            }, {
+                "input_tokens": 7,
+                "output_tokens": 11,
             }
         return next(responses), {"input_tokens": 3, "output_tokens": 5}
 
@@ -3376,7 +3428,10 @@ def test_batch_contract_failure_repairs_once_with_fresh_fallback_result(service_
         document = session.get(CleaningDocument, document_id)
         task = session.get(ModelCleaningTask, task_id)
         assert document.status == "shard_pending"
-        assert task.result_counts == {
+        from ai_management.cleaning import _serialize_model_task
+
+        assert task.result_counts["_batch_projected"] is True
+        assert _serialize_model_task(task)["result_counts"] == {
             "candidate_count": 1,
             "succeeded": 1,
             "excluded": 0,
@@ -3657,9 +3712,15 @@ def test_terminal_output_fetch_failure_preserves_result_for_retry(service_db, mo
         "apply_async",
         lambda **kwargs: scheduled.append(kwargs),
     )
-    monkeypatch.setattr(
-        model_cleaning, "_finish_model_task", lambda _task_id, _lease_handle=None: None
-    )
+
+    def complete_local(identifier, _lease_handle=None):
+        with service_db() as db:
+            row = db.get(ModelCleaningTask, identifier)
+            assert row.status == "validating"
+            row.status = "completed"
+            db.commit()
+
+    monkeypatch.setattr(model_cleaning, "_finish_model_task", complete_local)
 
     assert model_cleaning.poll_batch_model_task.run(task_id) is True
     with service_db() as session:
@@ -4764,6 +4825,7 @@ def test_cancel_model_task_cleans_terminal_files_and_shard_pending_documents(
         def cancel_batch(self, provider_batch_id):
             assert provider_batch_id == "cancel-active-batch"
             return {
+                "status": "cancelled",
                 "output_file_id": "cancel-active-output",
                 "error_file_id": "cancel-active-error",
             }
@@ -4790,13 +4852,17 @@ def test_cancel_model_task_cleans_terminal_files_and_shard_pending_documents(
     with service_db() as session:
         task = session.get(ModelCleaningTask, task_id)
         assert task.status == "cancelled"
+        assert task.cleanup_status == "completed"
+        assert session.scalar(select(ExternalDeletionTask)) is None
         for document_id in document_ids:
             document = session.get(CleaningDocument, document_id)
             assert document.status == "review_required"
             assert document.error_code == "MODEL_TASK_CANCELLED"
 
 
+@pytest.mark.parametrize("receipt", [{"status": "cancelling"}, {"status": "finalizing"}, {}])
 def test_admin_cancel_preserves_cancelling_provider_batch_for_cleanup(
+    receipt,
     service_db,
     monkeypatch,
 ):
@@ -4835,7 +4901,7 @@ def test_admin_cancel_preserves_cancelling_provider_batch_for_cleanup(
 
         def cancel_batch(self, provider_batch_id):
             assert provider_batch_id == "cancelling-batch"
-            return {"status": "cancelling"}
+            return receipt
 
         def delete_file(self, file_id):
             deleted.append(file_id)
@@ -4866,7 +4932,9 @@ def test_admin_cancel_preserves_cancelling_provider_batch_for_cleanup(
         assert retry.payload["file_ids"] == ["cancelling-input"]
 
 
+@pytest.mark.parametrize("receipt", [{"status": "cancelling"}, {"status": "finalizing"}, {}])
 def test_bailian_batch_cleanup_retry_keeps_cancelling_batch(
+    receipt,
     service_db,
     monkeypatch,
 ):
@@ -4892,7 +4960,7 @@ def test_bailian_batch_cleanup_retry_keeps_cancelling_batch(
 
         def cancel_batch(self, provider_batch_id):
             assert provider_batch_id == "cancelling-batch-2"
-            return {"status": "cancelling"}
+            return receipt
 
         def delete_file(self, file_id):
             deleted.append(file_id)
@@ -4912,6 +4980,56 @@ def test_bailian_batch_cleanup_retry_keeps_cancelling_batch(
         )
         assert retry is not None
         assert retry.attempts == 1
+
+
+def test_cancel_retry_retains_new_file_ids_until_terminal(service_db, monkeypatch):
+    from ai_management.workers.tasks import maintenance
+
+    with service_db() as session:
+        session.add(
+            ExternalDeletionTask(
+                kind="bailian_batch",
+                external_id="batch-still-active",
+                payload={"model_task_id": "test-task", "file_ids": ["known-input"]},
+                next_attempt_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+            )
+        )
+        session.commit()
+
+    deleted = []
+    receipts = iter(
+        [
+            {"output_file_id": "new-output", "error_file_id": "new-error"},
+            {"status": "cancelled"},
+        ]
+    )
+
+    class Client:
+        def __init__(self, **kw):
+            pass
+
+        def cancel_batch(self, batch):
+            assert batch == "batch-still-active"
+            return next(receipts)
+
+        def delete_file(self, key):
+            deleted.append(key)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(maintenance, "BailianClient", Client)
+    maintenance._retry_external_deletions()
+    assert not deleted
+    with service_db() as session:
+        item = session.scalar(select(ExternalDeletionTask))
+        assert item.payload["file_ids"] == ["known-input", "new-error", "new-output"]
+        item.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+    maintenance._retry_external_deletions()
+    assert sorted(deleted) == ["known-input", "new-error", "new-output"]
+    with service_db() as session:
+        assert session.scalar(select(ExternalDeletionTask)) is None
 
 
 def test_bailian_batch_cleanup_retry_deletes_returned_files(
@@ -4941,6 +5059,7 @@ def test_bailian_batch_cleanup_retry_deletes_returned_files(
         def cancel_batch(self, provider_batch_id):
             assert provider_batch_id == "orphan-batch-2"
             return {
+                "status": "cancelled",
                 "output_file_id": "returned-output-2",
                 "error_file_id": "returned-error-2",
             }
@@ -4966,7 +5085,9 @@ def test_bailian_batch_cleanup_retry_deletes_returned_files(
         )
 
 
+@pytest.mark.parametrize("receipt", [{"status": "cancelling"}, {"status": "finalizing"}, {}])
 def test_cancelled_provider_cleanup_preserves_nonterminal_batch_reference(
+    receipt,
     service_db,
 ):
     from ai_management.workers.tasks import model_cleaning as worker
@@ -4993,7 +5114,7 @@ def test_cancelled_provider_cleanup_preserves_nonterminal_batch_reference(
     class FakeClient:
         def cancel_batch(self, provider_batch_id):
             assert provider_batch_id == "cancel-helper-batch"
-            return {"status": "cancelling"}
+            return receipt
 
         def delete_file(self, file_id):
             deleted.append(file_id)

@@ -36,7 +36,7 @@
     {
       "id": "activity-cleaning",
       "title": "活动清洗策略",
-      "status": "verified",
+      "status": "done",
       "paths": [
         "ai_management/activity_cleaning.py",
         "ai_management/cleaning.py",
@@ -50,14 +50,14 @@
         "AC-004"
       ],
       "optional": false,
-      "updated_at": "2026-10-15T13:53:54+08:00",
-      "last_change_summary": "Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.",
-      "last_changed_at": "2026-10-15T13:46:51+08:00"
+      "updated_at": "2026-12-15T10:42:06+08:00",
+      "last_change_summary": "登记 YS 验收计费额度变更的影响范围",
+      "last_changed_at": "2026-12-15T10:30:59+08:00"
     },
     {
       "id": "cleaning-publication",
       "title": "清洗发布与 metadata",
-      "status": "verified",
+      "status": "done",
       "paths": [
         "ai_management/workers/tasks/cleaning.py",
         "knowledge_cleaner/dify.py"
@@ -67,9 +67,9 @@
         "AC-004"
       ],
       "optional": false,
-      "updated_at": "2026-10-15T13:53:54+08:00",
-      "last_change_summary": "Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.",
-      "last_changed_at": "2026-10-15T13:46:51+08:00"
+      "updated_at": "2026-12-15T10:42:06+08:00",
+      "last_change_summary": "登记 YS 验收计费额度变更的影响范围",
+      "last_changed_at": "2026-12-15T10:30:59+08:00"
     },
     {
       "id": "activity-chatflow",
@@ -118,12 +118,12 @@
   ],
   "documentation": {
     "status": "current",
-    "last_code_change_at": "2026-10-15T13:46:47+08:00",
-    "last_synced_at": "2026-10-15T13:46:51+08:00",
-    "last_sync_summary": "Validate recovery source operation kind, lowercase hex fingerprint and exact phase marker before frozen artifact selection; reject malformed sources atomically and retain terminal-status cache behavior.",
+    "last_code_change_at": "2026-12-15T10:30:56+08:00",
+    "last_synced_at": "2026-12-15T10:30:59+08:00",
+    "last_sync_summary": "登记 YS 验收计费额度变更的影响范围",
     "pending_changed_paths": [],
-    "changelog_fingerprint": "2924d72f9129d65f2258ea137e4ce0781d6b2b26d9260138e8312435057aa67a"
+    "changelog_fingerprint": "2aefdd902ef862451281473f285a4ecec7317f82515b5c090b917963b2463e7a"
   },
   "created_at": "2026-08-16T15:17:11+08:00",
-  "updated_at": "2026-10-15T13:53:54+08:00"
+  "updated_at": "2026-12-15T10:42:06+08:00"
 }
