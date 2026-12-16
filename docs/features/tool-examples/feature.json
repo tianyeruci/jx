@@ -155,7 +155,7 @@
         "AC-006"
       ],
       "optional": false,
-      "updated_at": "2026-12-16T00:53:07+08:00",
+      "updated_at": "2026-12-16T09:22:24+08:00",
       "last_change_summary": "Document whole-draft selection and the two regression cases. No changes to the example catalogue.",
       "last_changed_at": "2026-12-16T00:29:12+08:00"
     }
@@ -183,6 +183,6 @@
     "changelog_fingerprint": "f4a667097197d09281fe1c3b11471473ae2379e46a61a8c9654906851957611b"
   },
   "created_at": "2026-08-17T02:18:13+08:00",
-  "updated_at": "2026-12-16T00:53:07+08:00",
+  "updated_at": "2026-12-16T09:22:24+08:00",
   "last_abandon_reason": "独立复核修正完成，重新建立以当前修正工作树为基线的治理周期"
 }

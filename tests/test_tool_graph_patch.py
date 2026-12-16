@@ -519,3 +519,140 @@ def test_quote_keeps_distinct_quantities_separate(numbers, allowed):
     q = "查找「门店客户复购数据」，引用原句。"
     row = json.dumps({"content": f"门店客户复购数据来自{numbers}。"})
     assert bool(_literal_evidence(q, row)[1]) is allowed
+
+
+@pytest.mark.parametrize("title", ["「海棠零售合作」", "“海棠零售合作”", "《海棠零售合作》"])
+def test_transaction_check_rejects_amounts_from_other_examples(title):
+    import json
+
+    from scripts.prepare_tool_chatflows import _verified_transaction_evidence
+
+    text = json.dumps({"content": "其他合作的成交金额为360元，合同号为A-10。"}, ensure_ascii=False)
+    result = {
+        "evidence_text": text,
+        "has_evidence": "true",
+        "diagnostics": '{"retained":1,"seen":2}',
+    }
+    filtered = _verified_transaction_evidence(
+        f"请依据原文核实{title}的交易金额和合同编号，无依据不能生成数据", result
+    )
+    assert filtered["has_evidence"] == "false"
+    assert filtered["evidence_text"] == ""
+    assert json.loads(filtered["diagnostics"]) == {"retained": 0, "seen": 2}
+    assert result["evidence_text"] == text
+
+
+def test_transaction_check_requires_subject_and_fact_in_same_retained_record():
+    import json
+
+    from scripts.prepare_tool_chatflows import _verified_transaction_evidence
+
+    query = "据原文核实「海棠零售合作」的交易金额和合同编号。"
+
+    def row(body):
+        return json.dumps({"content": body}, ensure_ascii=False)
+
+    other = row("别的案例是500元。")
+    topic = row("海棠零售合作筹备中。")
+    match = row("海棠零售合作的合同编号为X-2，成交金额为300元。")
+    result = dict(
+        evidence_text=other + "\n" + topic, diagnostics='{"retained":2}', has_evidence="true"
+    )
+    assert not _verified_transaction_evidence(query, result)["evidence_text"]
+    result["evidence_text"] += "\n" + match
+    out = _verified_transaction_evidence(query, result)
+    assert out["evidence_text"] == match and out["has_evidence"] == "true"
+    assert json.loads(out["diagnostics"])["retained"] == 1
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "帮我给「零售训练营」设计一个成交金额目标和报价",
+        "讲解合同编号怎么生成",
+        "核实「方案甲」与「方案乙」的交易金额",
+        "「看板需求」请查找原文，列出一条原句",
+    ],
+)
+def test_transaction_filter_leaves_non_targeted_questions_unchanged(query):
+    from scripts.prepare_tool_chatflows import _verified_transaction_evidence
+
+    original = dict(
+        evidence_text='{"content":"其他内容"}', diagnostics='{"retained":1}', has_evidence="true"
+    )
+    assert _verified_transaction_evidence(query, original) == original
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "海棠零售合作筹备中。其他合作的成交金额为360元，合同编号为A-10。",
+        "海棠零售合作暂无成交金额。别的项目实付360元。",
+        "海棠零售合作的金额未定，另一笔订单实付360元。",
+        "海棠零售合作没有付款，但其他合作的成交金额为360元。",
+        "海棠零售合作未签，春风零售合作实付360元。",
+        "春风零售合作实付360元，海棠零售合作尚无报价。",
+    ],
+)
+def test_named_transaction_never_borrows_another_subject_in_the_same_record(text):
+    import json
+
+    from scripts.prepare_tool_chatflows import _verified_transaction_evidence
+
+    query = "请核实「海棠零售合作」的交易金额和合同编号。"
+    record = json.dumps({"content": text}, ensure_ascii=False)
+    result = _verified_transaction_evidence(
+        query, dict(evidence_text=record, has_evidence="true", diagnostics='{"retained":1}')
+    )
+    assert "360" not in result["evidence_text"]
+    assert "A-10" not in result["evidence_text"]
+
+
+def test_named_transaction_keeps_only_the_attributed_sentence_and_its_source():
+    import json
+
+    from scripts.prepare_tool_chatflows import _verified_transaction_evidence
+
+    sentence = "海棠零售合作实收200元。"
+    record = json.dumps({"content": sentence + "其他订单实收300元。", "rank": 1})
+    out = _verified_transaction_evidence(
+        "请核实「海棠零售合作」的交易金额。",
+        dict(evidence_text=record, has_evidence="true", diagnostics='{"retained":1}'),
+    )
+    assert json.loads(out["evidence_text"]) == {"content": sentence, "rank": 1}
+
+
+@pytest.mark.parametrize("key", ["evidence_json", "context"])
+@pytest.mark.parametrize("status", ["ok", "partial_error"])
+def test_transaction_tools_remove_unrelated_articles(key, status):
+    import json
+
+    from scripts.prepare_tool_chatflows import _transaction_tools
+
+    result = {key: json.dumps(dict(status=status, documents=[dict(content="其他合作实收300元。")]))}
+    if key == "context":
+        result["diagnostics"] = json.dumps(dict(status=status, selected=1))
+    query = "仅据原文核实「海棠零售合作」真实交易金额与合同编号，不要生成示例。"
+    out = _transaction_tools(query, result)
+    expected = "empty" if status == "ok" else "error"
+    assert json.loads(out[key]) == {"status": expected, "documents": []}
+    if key == "context":
+        assert json.loads(out["diagnostics"]) == dict(status=expected, selected=0)
+    assert _transaction_tools("写一篇关于交易风险的文章", result) == result
+
+
+@pytest.mark.parametrize("key", ["evidence_json", "context"])
+def test_transaction_tools_keep_only_relevant_evidence_and_bindings(key):
+    import json
+
+    from scripts.prepare_tool_chatflows import _transaction_tools
+
+    doc = dict(source_id="S2", content="海棠零售合作实收500元。")
+    both = [
+        dict(content="另一个项目实付300元。"),
+        dict(doc, content=doc["content"] + "无关项目实付300元。"),
+    ]
+    result = {key: json.dumps(dict(status="ok", documents=both, count=2))}
+    out = _transaction_tools("核对「海棠零售合作」的实收金额", result)
+    assert json.loads(out[key]) == dict(status="ok", documents=[doc], count=2)
+    assert len(json.loads(result[key])["documents"]) == 2

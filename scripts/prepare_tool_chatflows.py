@@ -573,6 +573,175 @@ def _literal_evidence(query, evidence_text):
     return unchanged
 
 
+def _verified_transaction_evidence(query, result):
+    """Keep unrelated examples out of a named transaction fact check."""
+    import json
+    import re
+
+    if not isinstance(query, str) or not result.get("evidence_text"):
+        return result
+    matches = list(re.finditer(r"「([^「」\n]+)」|“([^“”\n]+)”|《([^《》\n]+)》", query))
+    if len(matches) != 1 or len(re.findall(r"[「」“”《》]", query)) != 2:
+        return result
+    match = matches[0]
+    outside = query[: match.start()] + " " + query[match.end() :]
+    if not re.search(r"核实|核对|查证|查明|查到|依据原文|根据原文|据原文|原文.{0,12}证据", outside):
+        return result
+    if re.search(r"定价建议|设计方案|对比|比照|怎么写|如何编|生成模板|编写模板", outside):
+        return result
+    money = bool(re.search(r"金额|实付|实收|成交价|付款额|交易额", outside))
+    contract = bool(re.search(r"(?:合同|订单|交易)(?:的)?(?:号|编号|单号)", outside))
+    if not money and not contract:
+        return result
+    title = next(t.strip() for t in match.groups() if t)
+    if not 2 <= len(title) <= 120:
+        return result
+    kept = []
+    for line in result["evidence_text"].splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        text = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(text, str) or title not in text:
+            continue
+        # Never pass a neighbouring example just because both facts are in one chunk.
+        selected = []
+        for sentence in re.findall(r"[^。！？；\n]+[。！？；]?", text):
+            if title not in sentence:
+                continue
+            # A comma may introduce a second subject. Only retain the named
+            # clause followed by explicit, subjectless transaction fields.
+            clauses = re.split(r"[，,](?!\d{3}(?:\D|$))", sentence.replace(title, "◆"))
+            if "◆" not in clauses[0] or any(
+                not re.match(
+                    r"^(?:◆|(?:其|该笔|对应的|本次)?(?:合同|订单|交易|付款|成交|金额|实收|实付|编号))",
+                    clause.strip(),
+                )
+                for clause in clauses[1:]
+            ):
+                continue
+            context = sentence.replace(title, "")
+            if re.search(
+                r"其他|其它|另[外一]|别的|其余|相比|对比|例如|比如|举例|并非|而是|反之|"
+                r"[「《“][^」》”]+[」》”]",
+                context,
+            ):
+                continue
+            if (
+                money
+                and re.search(
+                    r"金额|成交价|实收|实付|付款|交易额|[￥¥]|[0-9零一二三四五六七八九十百千万亿]\s*元",
+                    context,
+                )
+            ) or (contract and re.search(r"(?:合同|订单|交易)(?:的)?(?:号|编号|单号)", context)):
+                selected.append(sentence)
+        if selected:
+            fragment = "\n".join(selected)
+            kept.append(
+                line
+                if fragment == text
+                else json.dumps(dict(item, content=fragment), ensure_ascii=False)
+            )
+    diag = json.loads(result["diagnostics"])
+    diag["retained"] = len(kept)
+    return dict(
+        result,
+        evidence_text="\n".join(kept),
+        has_evidence="true" if kept else "false",
+        diagnostics=json.dumps(diag, ensure_ascii=False),
+    )
+
+
+def _transaction_tools(query, result):
+    """Apply the same subject check after the two tools' normal article filters."""
+    import json
+
+    key = "evidence_json" if "evidence_json" in result else "context"
+    packet = json.loads(result[key])
+    docs = packet.get("documents")
+    if not docs:
+        return result
+    evidence = "\n".join(json.dumps(doc, ensure_ascii=False) for doc in docs)
+    trimmed = _verified_transaction_evidence(query, dict(evidence_text=evidence, diagnostics="{}"))
+    if trimmed["evidence_text"] == evidence:
+        return result
+    chosen = [json.loads(line) for line in trimmed["evidence_text"].splitlines()]
+    packet["documents"] = chosen
+    if not chosen:
+        packet["status"] = "error" if packet["status"] in ("partial_error", "error") else "empty"
+    out = {**result, key: json.dumps(packet, ensure_ascii=False, separators=(",", ":"))}
+    if "diagnostics" in result:
+        diag = json.loads(result["diagnostics"])
+        diag.update(status=packet["status"], selected=len(chosen))
+        out["diagnostics"] = json.dumps(diag, ensure_ascii=False)
+    return out
+
+
+def _tool_transaction_patch():
+    import inspect
+
+    return (
+        "\n_before_tx_merge = main\n"
+        + inspect.getsource(_verified_transaction_evidence)
+        + "\n"
+        + inspect.getsource(_transaction_tools)
+        + """
+def main(query, **kwargs):
+    return _transaction_tools(query, _before_tx_merge(**kwargs))
+"""
+    )
+
+
+def prepare_transaction_tools(role: str, graph: dict[str, Any]) -> dict[str, Any]:
+    """Bind the user question to the verified post-retrieval merge node only."""
+    import hashlib
+
+    signatures = {
+        "moments": ("batches", "d7d730e45826639df912338db0bb1d684c234f851bf187b164c2cbb9276600e0"),
+        "writing": ("packets", "c97f006a78a3998aa11874b8a74b00693864a9c12f6996d5a6566c8d85b7e0e1"),
+    }
+    if role not in signatures:
+        raise ValueError("unsupported tool")
+    argument, expected = signatures[role]
+    result = copy.deepcopy(graph)
+    (data,) = [node["data"] for node in result["nodes"] if node["id"] == "merge_evidence"]
+    if data["type"] != "code":
+        raise ValueError("invalid evidence merge")
+    guard = _ARTICLE_GUARD if role == "moments" else ""
+    patch = _tool_transaction_patch()
+    code = data["code"]
+    if guard and not code.endswith(guard):
+        raise ValueError("missing article filter")
+    old = code.removesuffix(guard).removesuffix(patch) + guard
+    if hashlib.sha256(old.encode()).hexdigest() != expected:
+        raise ValueError("unverified merge source")
+    binding = dict(variable="query", value_selector=["sys", "query"])
+    if code != old:
+        if data["variables"][-1] != binding:
+            raise ValueError("invalid query binding")
+        data["variables"].pop()
+    if [v["variable"] for v in data["variables"]] != [argument]:
+        raise ValueError("invalid merge inputs")
+    data["variables"].append(binding)
+    data["code"] = old.removesuffix(guard) + patch + guard
+    compile(data["code"], "merge", "exec")
+    return result
+
+
+def _transaction_patch():
+    import inspect
+
+    return (
+        "\n_before_transaction = main\n"
+        + inspect.getsource(_verified_transaction_evidence)
+        + """
+def main(query, **kwargs):
+    return _verified_transaction_evidence(query, _before_transaction(query, **kwargs))
+"""
+    )
+
+
 def prepare_business_references(graph: dict[str, Any]) -> dict[str, Any]:
     """Patch the two verified YS code nodes, preserving the original answer and state protocol."""
     import hashlib
@@ -624,7 +793,8 @@ def main(query,evidence_text,**kwargs):
     return _prior_reference(**kwargs)
 """
         raw = node["code"]
-        old = raw.removesuffix(patch)
+        guard = _transaction_patch() if idx == 17 else ""
+        old = raw.removesuffix(guard).removesuffix(patch)
         if hashlib.sha256(old.encode()).hexdigest() != signature:
             raise ValueError("citation code changed")
         variables = node["variables"]
@@ -635,7 +805,7 @@ def main(query,evidence_text,**kwargs):
         if [v["variable"] for v in variables] != arguments:
             raise ValueError("citation inputs changed")
         node["variables"] = variables + extra
-        node["code"] = old + patch
+        node["code"] = old + patch + guard
         compile(node["code"], "citation", "exec")
     writer = nodes[18]["data"]
     if (
