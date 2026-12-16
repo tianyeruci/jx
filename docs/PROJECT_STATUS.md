@@ -9,7 +9,7 @@
 | moments-ip-methodology | 朋友圈顾问 IP 方法论 Prompt 与案例增量 | engineering-change | stale_requirements | standard | 0/4 | current | 2026-08-30T15:33:18+08:00 |
 | qwen-batch-cleaning | 千问 Batch 清洗策略验证与轮询修复 | engineering-change | done | high | 5/8 | current | 2026-12-15T16:55:38+08:00 |
 | recent-activity | 最近活动清洗与商业顾问 Chatflow 接入 | feature | stale_requirements | high | 2/4 | current | 2026-12-15T16:55:38+08:00 |
-| tool-examples | 朋友圈与日常写作可配置案例目录 | feature | done | standard | 6/7 | current | 2026-12-16T10:04:33+08:00 |
+| tool-examples | 朋友圈与日常写作可配置案例目录 | feature | done | standard | 6/7 | current | 2026-12-16T18:27:04+08:00 |
 
 ## Functional Module Progress
 
