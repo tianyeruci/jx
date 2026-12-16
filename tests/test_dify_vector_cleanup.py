@@ -272,3 +272,121 @@ def test_lookup_only_preserves_all_other_worker_methods(monkeypatch):
     assert result.endswith(source.split(b"res.objects:")[1])
     assert b"def literal_candidates(" in result
     assert b"def delete_nodes(" not in result and b"def object_key(" not in result
+
+
+def _entry(node, owner="doc1", text="共用段落"):
+    return SimpleNamespace(page_content=text, metadata=dict(doc_id=node, document_id=owner))
+
+
+class WriteCollection(Collection):
+    def __init__(self, rows):
+        super().__init__([])
+        self.rows = [SimpleNamespace(uuid=key, properties=doc.metadata) for key, doc in rows]
+
+    def fetch_objects(self, *, filters, return_properties, limit):
+        assert return_properties == ["doc_id", "document_id"]
+        self.reads += 1
+        return SimpleNamespace(objects=[r for r in self.rows if filters.check(r)][:limit])
+
+
+def _keys(coll, docs):
+    from uuid import NAMESPACE_URL, uuid5
+
+    from scripts.prepare_dify_weaviate import object_key, resolve_write_ids
+
+    ids = [str(uuid5(NAMESPACE_URL, object_key(doc))) for doc in docs]
+    return resolve_write_ids(coll, docs, ids, Filter)
+
+
+def test_legacy_replay_and_new_duplicate_in_both_orders():
+    from uuid import NAMESPACE_URL, uuid5
+
+    old = _entry("node-a")
+    new = _entry("node-b", "doc2")
+    legacy = str(uuid5(NAMESPACE_URL, old.page_content))
+    c = WriteCollection([(legacy, old)])
+    pair = _keys(c, [old, new])
+    assert pair[0] == legacy and pair[1] != legacy
+    assert _keys(c, [new, old]) == pair[::-1]
+    assert _keys(WriteCollection(list(zip(pair, [old, new]))), [old, new]) == pair
+    assert _keys(WriteCollection([]), [old, new])[0] != legacy
+
+
+def test_keys_stable_after_delete_and_reimport():
+    a, b = _entry("a"), _entry("b", "doc2")
+    ids = _keys(WriteCollection([]), [a, b])
+    assert ids[0] != ids[1]
+    c = WriteCollection([(ids[1], b)])
+    assert _keys(c, [a]) == ids[:1]
+    assert _keys(c, [_entry("b", "doc2", "修改后的内容")]) == ids[1:]
+
+
+def test_legacy_mapping_keeps_new_keys_and_order_across_batches():
+    docs = [_entry(str(i)) for i in range(67)]
+    c = WriteCollection([])
+    assert len(set(_keys(c, docs))) == 67
+    assert c.reads == 3
+
+
+@pytest.mark.parametrize(
+    "conflict", ["owner", "overwrite", "two", "unknown_key", "same_batch", "blank"]
+)
+def test_write_rejects_ambiguous_mapping(conflict):
+    from uuid import NAMESPACE_URL, uuid5
+
+    a = _entry("a")
+    uid = _keys(WriteCollection([]), [a])[0]
+    legacy = str(uuid5(NAMESPACE_URL, a.page_content))
+    stored = {
+        "owner": [(uid, _entry("a", "other"))],
+        "overwrite": [(uid, _entry("other"))],
+        "two": [(uid, a), (legacy, a)],
+        "unknown_key": [("unresolved", a)],
+        "same_batch": [],
+        "blank": [],
+    }[conflict]
+    docs = [a, a] if conflict == "same_batch" else [_entry(" ")] if conflict == "blank" else [a]
+    with pytest.raises(ValueError):
+        _keys(WriteCollection(stored), docs)
+
+
+def test_modes_reject_conflicting_requests():
+    with pytest.raises(ValueError):
+        prepare_adapter(b"unverified", lookup_only=True, identity_only=True)
+
+
+def test_unmanaged_plain_text_keeps_fallback_without_overwriting_a_managed_node():
+    plain = SimpleNamespace(page_content="纯文本", metadata=None)
+    uid = _keys(WriteCollection([]), [plain])[0]
+    assert _keys(WriteCollection([(uid, SimpleNamespace(metadata={}))]), [plain]) == [uid]
+    with pytest.raises(ValueError):
+        _keys(WriteCollection([(uid, _entry("managed"))]), [plain])
+
+
+@pytest.mark.parametrize("api", [True, False])
+def test_compiled_identity_modes_keep_expected_search(monkeypatch, api):
+    import hashlib
+
+    from scripts import prepare_dify_weaviate as adapter
+
+    source = b"""class WeaviateVector:
+    def delete_by_ids(self, ids):
+        pass
+    def _get_uuids(self, documents):
+        uuids = []
+        for doc in documents:
+            uuid_val = _uuid.uuid5(URL_NAMESPACE, doc.page_content)
+        return uuids
+    def add_texts(self, documents,embeddings):
+        objs: list[DataObject] = []
+        return ids_out
+    def search_by_full_text(self, query, **kwargs):
+        for obj in res.objects:
+            yield obj
+"""
+    monkeypatch.setattr(adapter, "UPSTREAM_SHA256", hashlib.sha256(source).hexdigest())
+    result = adapter.prepare_adapter(source, identity_only=api)
+    compile(result, "test-adapter", "exec")
+    assert (b"def literal_candidates" in result) is not api
+    assert b"uuids = resolve_write_ids(col" in result
+    assert b"col.batch.failed_objects" in result

@@ -71,6 +71,62 @@ def object_key(doc) -> str:
     return doc.page_content
 
 
+def resolve_write_ids(collection, documents, proposed, filters):
+    """Reuse a verified legacy physical key on replay, without merging distinct nodes."""
+    from uuid import NAMESPACE_URL, uuid5
+
+    if len(documents) != len(proposed) or len(set(proposed)) != len(proposed):
+        raise ValueError("Invalid or duplicate write keys")
+    resolved = list(proposed)
+    for offset in range(0, len(documents), 32):
+        batch = documents[offset : offset + 32]
+        by_node = {}
+        plain = set()
+        conditions = []
+        for i, doc in enumerate(batch, offset):
+            meta = doc.metadata or {}
+            node = meta.get("doc_id")
+            if node is None and not meta.get("document_id"):
+                plain.add(proposed[i])
+                conditions.append(filters.by_id().equal(proposed[i]))
+                continue
+            if not isinstance(node, str) or not node.strip():
+                raise ValueError("Missing Dify node identity")
+            by_node[node] = i
+            conditions.extend(
+                [
+                    filters.by_property("doc_id").equal(node),
+                    filters.by_id().equal(proposed[i]),
+                ]
+            )
+        rows = collection.query.fetch_objects(
+            filters=filters.any_of(conditions),
+            limit=len(batch) + 1,
+            return_properties=["doc_id", "document_id"],
+        ).objects
+        seen = set()
+        for row in rows:
+            props = row.properties
+            node = props.get("doc_id")
+            if str(row.uuid) in plain and node is None and not props.get("document_id"):
+                continue
+            if node not in by_node or node in seen or not row.uuid:
+                raise ValueError("Ambiguous existing vector identity")
+            i = by_node[node]
+            doc = documents[i]
+            if str(props.get("document_id") or "") != str(doc.metadata.get("document_id") or ""):
+                raise ValueError("Existing node belongs to a different document")
+            uid = str(row.uuid)
+            legacy = str(uuid5(NAMESPACE_URL, doc.page_content))
+            if uid not in (legacy, proposed[i]) or (uid != proposed[i] and uid in proposed):
+                raise ValueError("Unrecognized vector key or legacy content change")
+            resolved[i] = uid
+            seen.add(node)
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("Duplicate physical vector keys")
+    return resolved
+
+
 def literal_candidates(rows, query, allowed_ids, top_k, scan):
     """Recover a short Chinese substring lost at word boundaries, within existing filters."""
     import re
@@ -112,8 +168,12 @@ def literal_candidates(rows, query, allowed_ids, top_k, scan):
     return (exact + rest)[:top_k]
 
 
-def prepare_adapter(source: bytes, *, lookup_only: bool = False) -> bytes:
+def prepare_adapter(
+    source: bytes, *, lookup_only: bool = False, identity_only: bool = False
+) -> bytes:
     """Patch node identity, deletion and scoped full-text lookup in the audited upstream adapter."""
+    if lookup_only and identity_only:
+        raise ValueError("Select one adapter mode")
     if hashlib.sha256(source).hexdigest() != UPSTREAM_SHA256:
         raise ValueError("Unexpected Dify Weaviate adapter digest")
     if lookup_only:
@@ -150,7 +210,21 @@ def prepare_adapter(source: bytes, *, lookup_only: bool = False) -> bytes:
     ).replace(original, b"            uuid_val = _uuid.uuid5(URL_NAMESPACE, object_key(doc))")
     if b"        def object_key(" not in updated:
         raise ValueError("Missing Weaviate node key helper")
-    return _patch_lookup(updated)
+    anchor = b"        objs: list[DataObject] = []"
+    tail = b"        return ids_out"
+    if updated.count(anchor) != 1 or updated.count(tail) != 1:
+        raise ValueError("Unexpected Weaviate batch method")
+    guard = textwrap.indent(inspect.getsource(resolve_write_ids), "        ").encode()
+    updated = updated.replace(
+        anchor,
+        guard + b"\n        uuids = resolve_write_ids(col, documents, uuids, Filter)\n" + anchor,
+    ).replace(
+        tail,
+        b'        if col.batch.failed_objects:\n            raise RuntimeError("Weaviate batch write failed")\n'
+        + tail,
+    )
+    compile(updated, "weaviate_vector.py", "exec")
+    return updated if identity_only else _patch_lookup(updated)
 
 
 def _patch_lookup(updated: bytes) -> bytes:
@@ -182,5 +256,14 @@ if __name__ == "__main__":
         action="store_true",
         help="Only patch full-text lookup. Preserve node IDs and deletion behavior.",
     )
+    parser.add_argument(
+        "--identity-only",
+        action="store_true",
+        help="Patch logical writes and deletions while retaining upstream search.",
+    )
     args = parser.parse_args()
-    sys.stdout.buffer.write(prepare_adapter(sys.stdin.buffer.read(), lookup_only=args.lookup_only))
+    sys.stdout.buffer.write(
+        prepare_adapter(
+            sys.stdin.buffer.read(), lookup_only=args.lookup_only, identity_only=args.identity_only
+        )
+    )
